@@ -47,6 +47,7 @@ class FakeSink:
         """Open the fake stream."""
         self.sink = sink_name
         self.rate = kwargs["rate"]
+        self.width = kwargs["bit_depth"] // 8
         FakeSink.received[sink_name] = bytearray()
 
     def write(self, data: bytes) -> None:
@@ -55,7 +56,7 @@ class FakeSink:
         if FakeSink.realtime and self.sink == "Front":
             import time  # noqa: PLC0415
 
-            time.sleep(len(data) / (self.rate * 2 * 4))
+            time.sleep(len(data) / (self.rate * 2 * self.width))
 
     def drain(self) -> None:
         """Record a drain."""
@@ -102,7 +103,7 @@ def surround_file_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @contextmanager
-def _system(*, pulse: bool = True) -> Iterator[None]:
+def _system(*, pulse: bool = True, bit_depth: int = 32) -> Iterator[None]:
     """Stand in for the PulseAudio parts of a host this test runner does not have."""
     init_mod = importlib.import_module(MODULE)
     prov_mod = importlib.import_module(f"{MODULE}.provider")
@@ -112,7 +113,7 @@ def _system(*, pulse: bool = True) -> Iterator[None]:
     with (
         patch.object(init_mod, "_get_pa_sink_options", return_value=options),
         patch.object(prov_mod.ctypes, "CDLL", cdll),
-        patch.object(prov_mod, "_query_sink_format", return_value=(192000, 32, 8)),
+        patch.object(prov_mod, "_query_sink_format", return_value=(192000, bit_depth, 8)),
         patch.object(prov_mod, "_derive_card_name", return_value=None),
     ):
         yield
@@ -163,9 +164,19 @@ def _peak_hz(samples: np.ndarray, rate: int) -> int:
     return int(np.fft.rfftfreq(len(samples), 1 / rate)[int(np.argmax(spectrum))].round())
 
 
-def _assert_pairs(rate: int, seconds: float) -> None:
+def _decode(data: bytes, bit_depth: int) -> np.ndarray:
+    """Decode what a sink received, in the sink's own sample format, to (frames, 2)."""
+    if bit_depth == 24:
+        packed = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3)
+        wide = np.zeros((len(packed), 4), dtype=np.uint8)
+        wide[:, 1:] = packed
+        return wide.view("<i4").reshape(-1, 2)
+    return np.frombuffer(data, dtype="<i2" if bit_depth == 16 else "<i4").reshape(-1, 2)
+
+
+def _assert_pairs(rate: int, seconds: float, bit_depth: int = 32) -> None:
     for sink, expected in TONES.items():
-        pcm = np.frombuffer(bytes(FakeSink.received[sink]), dtype=np.int32).reshape(-1, 2)
+        pcm = _decode(bytes(FakeSink.received[sink]), bit_depth)
         middle = pcm[len(pcm) // 4 : len(pcm) // 4 + rate // 4].astype(float)
         got = (_peak_hz(middle[:, 0], rate), _peak_hz(middle[:, 1], rate))
         assert all(abs(g - e) < 5 for g, e in zip(got, expected, strict=True)), (sink, got)
@@ -239,13 +250,15 @@ async def test_routing(mass: MusicAssistant) -> None:
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("seek", [0, 1.0])
-async def test_plays_each_pair(mass: MusicAssistant, surround_file: Path, seek: float) -> None:
-    """Each sink receives its own channel pair of the file, from the seek position on."""
-    with _system():
+@pytest.mark.parametrize(("bit_depth", "seek"), [(32, 0), (32, 1.0), (24, 0), (16, 0)])
+async def test_plays_each_pair(
+    mass: MusicAssistant, surround_file: Path, bit_depth: int, seek: float
+) -> None:
+    """Each sink receives its own channel pair, in its own sample format, from the seek on."""
+    with _system(bit_depth=bit_depth):
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6, seek))
-    _assert_pairs(player.sample_rate, 2.0 - seek)
+    _assert_pairs(player.sample_rate, 2.0 - seek, bit_depth)
     # drained before closing, so the end of the file is heard
     for sink in TONES:
         assert FakeSink.events.index((sink, "drain")) < FakeSink.events.index((sink, "close"))

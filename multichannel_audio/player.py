@@ -373,11 +373,12 @@ class MultiChannelPlayer(PlayerProtocol):
         if source_channels == 0:
             source_channels = self.channels
 
-        # MA delivers s32le at hardware sample rate
+        # ffmpeg always delivers s32le at the sink's rate: volume and demux work on
+        # int32 samples, and each pair is converted to the sink's own bit depth on write
         output_format = AudioFormat(
-            content_type=ContentType.from_bit_depth(self.bit_depth),
+            content_type=ContentType.PCM_S32LE,
             sample_rate=self.sample_rate,
-            bit_depth=self.bit_depth,
+            bit_depth=32,
             channels=source_channels,
         )
         self.logger.debug(
@@ -556,13 +557,12 @@ class MultiChannelPlayer(PlayerProtocol):
             if self._playback_task is asyncio.current_task():
                 self._playback_task = None
 
-    def _demux_and_write_all(  # noqa: C901, PLR0912
+    def _demux_and_write_all(  # noqa: C901
         self,
         pcm_data: bytes,
         streams: dict[str, PASimpleStream],
         is_float: bool,  # noqa: FBT001
         source_channels: int,
-        source_bit_depth: int = 32,
     ) -> None:
         """
         Demux interleaved PCM and write each pair to its PA sink sequentially.
@@ -570,11 +570,10 @@ class MultiChannelPlayer(PlayerProtocol):
         PA buffers are sized to absorb the full chunk so each write returns
         immediately. Sequential writes keep all sinks frame-aligned.
 
-        :param pcm_data: Interleaved multichannel PCM bytes (s32le, s16le, or f32).
+        :param pcm_data: Interleaved multichannel PCM bytes (s32le or f32).
         :param streams: Map of sink_name -> open PASimpleStream.
         :param is_float: True if pcm_data is float32.
         :param source_channels: Channel count in pcm_data.
-        :param source_bit_depth: Bit depth of pcm_data (16, 24, or 32).
         """
         channels = source_channels if source_channels > 0 else self.channels
         if is_float:
@@ -590,11 +589,12 @@ class MultiChannelPlayer(PlayerProtocol):
                     continue
                 pair = np.column_stack((samples[:, left_idx], samples[:, right_idx]))
                 streams[sink_name].write(
-                    np.clip(pair * 2147483647.0, -2147483648, 2147483647).astype(np.int32).tobytes()
+                    self._to_sink_format(
+                        np.clip(pair * 2147483647.0, -2147483648, 2147483647).astype(np.int32)
+                    )
                 )
         else:
-            dtype = np.int16 if source_bit_depth == 16 else np.int32
-            samples = np.frombuffer(pcm_data, dtype=dtype)
+            samples = np.frombuffer(pcm_data, dtype=np.int32)
             num_frames = len(samples) // channels
             if num_frames == 0:
                 return
@@ -616,13 +616,7 @@ class MultiChannelPlayer(PlayerProtocol):
                         len(pair),
                         int(np.abs(pair).max()),
                     )
-                if source_bit_depth == 16:
-                    streams[sink_name].write((pair.astype(np.int32) << 16).tobytes())
-                elif source_bit_depth == 24:
-                    pair_bytes = pair.view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
-                    streams[sink_name].write(pair_bytes)
-                else:
-                    streams[sink_name].write(pair.tobytes())
+                streams[sink_name].write(self._to_sink_format(pair))
 
     async def _stop_playback(self) -> None:
         """Cancel and await the playback task if running."""
@@ -654,3 +648,16 @@ class MultiChannelPlayer(PlayerProtocol):
             provider=self.provider_id,
             category=CACHE_CATEGORY_PREV_STATE,
         )
+
+    def _to_sink_format(self, pair: np.ndarray) -> bytes:
+        """
+        Convert an int32 stereo pair to the sample format of the PA sinks.
+
+        :param pair: Array of int32 samples, shaped (frames, 2).
+        """
+        if self.bit_depth == 16:
+            return (pair >> 16).astype("<i2").tobytes()
+        if self.bit_depth == 24:
+            # packed s24le: the three high bytes of each little-endian int32 sample
+            return pair.astype("<i4").view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
+        return pair.astype("<i4").tobytes()
