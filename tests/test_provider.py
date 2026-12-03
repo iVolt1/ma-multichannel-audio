@@ -133,8 +133,10 @@ async def _add_provider(mass: MusicAssistant, values: dict[str, Any]) -> Any:
     raise AssertionError("the player was not registered")
 
 
-def _queue_item(stream_type: StreamType, path: str | None, channels: int, seek: float = 0) -> Any:
-    details = MagicMock(stream_type=stream_type, path=path, seek_position=seek)
+def _queue_item(
+    stream_type: StreamType, path: str | None, channels: int, seek: float = 0, duration: int = 2
+) -> Any:
+    details = MagicMock(stream_type=stream_type, path=path, seek_position=seek, duration=duration)
     details.audio_format.channels = channels
     details.audio_format.sample_rate = 48000
     return MagicMock(streamdetails=details)
@@ -299,3 +301,12 @@ async def test_stop_does_not_drain(mass: MusicAssistant, surround_file: Path) ->
     finally:
         FakeSink.realtime = False
     assert not any(action == "drain" for _, action in FakeSink.events)
+
+
+@needs_ffmpeg
+async def test_resume_at_end_starts_over(mass: MusicAssistant, surround_file: Path) -> None:
+    """A resume at the end of a file that already played out starts it from the beginning."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6, seek=2.0))
+    _assert_pairs(player.sample_rate, 2.0)

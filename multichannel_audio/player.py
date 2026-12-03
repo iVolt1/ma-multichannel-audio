@@ -256,6 +256,15 @@ class MultiChannelPlayer(PlayerProtocol):
                     file_path = sd.path
                     source_channels = sd.audio_format.channels
                     seek_position = float(sd.seek_position or 0)
+                    if sd.duration and seek_position >= sd.duration:
+                        # a resume at or past the end (the track already played out)
+                        # would play nothing: start the file from the beginning
+                        self.logger.debug(
+                            "Seek %.1fs is at or past the end (%ss); starting from 0",
+                            seek_position,
+                            sd.duration,
+                        )
+                        seek_position = 0.0
         except Exception as err:  # noqa: BLE001 - fall back to MA's stream URL
             self.logger.debug("Could not read streamdetails: %s", err)
         if file_path:
