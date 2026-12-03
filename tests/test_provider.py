@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import shutil
 import subprocess
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
@@ -42,6 +43,9 @@ class FakeSink:
     received: ClassVar[dict[str, bytearray]] = {}
     events: ClassVar[list[tuple[str, str]]] = []
     realtime = False
+    # set to make writes block after this many chunks until the sink is restarted
+    stall_after: int | None = None
+    restarted = threading.Event()
 
     def __init__(self, sink_name: str, **kwargs: Any) -> None:
         """Open the fake stream."""
@@ -52,6 +56,11 @@ class FakeSink:
 
     def write(self, data: bytes) -> None:
         """Record a chunk; real sinks drain in parallel, so pace on one of them."""
+        stall_at = FakeSink.stall_after
+        if stall_at is not None and self.sink == "Front":
+            chunk_frames = len(data) // (2 * self.width)
+            if len(FakeSink.received[self.sink]) // (2 * self.width) >= stall_at * chunk_frames:
+                FakeSink.restarted.wait(timeout=10)
         FakeSink.received[self.sink] += data
         if FakeSink.realtime and self.sink == "Front":
             import time  # noqa: PLC0415
@@ -309,4 +318,27 @@ async def test_resume_at_end_starts_over(mass: MusicAssistant, surround_file: Pa
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6, seek=2.0))
+    _assert_pairs(player.sample_rate, 2.0)
+
+
+@needs_ffmpeg
+async def test_stalled_card_is_restarted(mass: MusicAssistant, surround_file: Path) -> None:
+    """When the card stops taking audio, its sink is suspended and resumed, and play goes on."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    kicks: list[str] = []
+
+    def _restart(sink_name: str) -> bool:
+        kicks.append(sink_name)
+        FakeSink.restarted.set()
+        return True
+
+    FakeSink.restarted.clear()
+    FakeSink.stall_after = 30
+    try:
+        with patch(f"{MODULE}.pa_simple.suspend_resume_sink", _restart):
+            await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
+    finally:
+        FakeSink.stall_after = None
+    assert kicks == [HDMI]
     _assert_pairs(player.sample_rate, 2.0)

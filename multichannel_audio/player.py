@@ -29,11 +29,14 @@ from .constants import (
     CACHE_CATEGORY_PREV_STATE,
     CHANNEL_MAP_CUSTOM,
     CHANNEL_MAP_FLAC,
+    CONF_PA_SINK_NAME,
     DEFAULT_HARDWARE_VOLUME_CEILING,
     DEFAULT_PLAYER_VOLUME,
     DEVICE_UUID_NAMESPACE,
+    MAX_STALL_KICKS,
     PAIR_INDICES_BY_MAP,
     VOLUME_CONTROL_SOFTWARE,
+    WRITE_STALL_SECONDS,
 )
 
 if TYPE_CHECKING:
@@ -518,9 +521,10 @@ class MultiChannelPlayer(PlayerProtocol):
                         list(streams.keys()),
                         source_channels,
                     )
-                await self.mass.loop.run_in_executor(
+                write = self.mass.loop.run_in_executor(
                     None, self._demux_and_write_all, pcm, streams, is_float, source_channels
                 )
+                await self._await_write(write)
                 if not clock_started and streams:
                     # elapsed is reported relative to the start of this stream (the queue
                     # adds the item's seek_position itself). The first write is only heard
@@ -670,3 +674,30 @@ class MultiChannelPlayer(PlayerProtocol):
             # packed s24le: the three high bytes of each little-endian int32 sample
             return pair.astype("<i4").view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
         return pair.astype("<i4").tobytes()
+
+    async def _await_write(self, write: asyncio.Future[None]) -> None:
+        """
+        Wait for one round of pair writes, restarting a stalled sound card if needed.
+
+        A write blocks only until PA has room, which takes a few ms. When it blocks for
+        WRITE_STALL_SECONDS the card has stopped playing out (the snd_ctxfi DMA stall), so
+        the master sink is suspended and resumed, as running pactl by hand clears it.
+
+        :param write: The executor future of the writes.
+        """
+        from .pa_simple import suspend_resume_sink  # noqa: PLC0415
+
+        for attempt in range(1, MAX_STALL_KICKS + 1):
+            done, _ = await asyncio.wait({write}, timeout=WRITE_STALL_SECONDS)
+            if done:
+                break
+            master = str(self.provider.config.get_value(CONF_PA_SINK_NAME) or "")
+            self.logger.warning(
+                "Writes to PulseAudio stalled for %.0fs; suspending and resuming %s (%d/%d)",
+                WRITE_STALL_SECONDS,
+                master,
+                attempt,
+                MAX_STALL_KICKS,
+            )
+            await self.mass.loop.run_in_executor(None, suspend_resume_sink, master)
+        await write

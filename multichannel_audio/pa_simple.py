@@ -232,6 +232,38 @@ class PASimpleStream:
         self.close()
 
 
+def suspend_resume_sink(sink_name: str) -> bool:
+    """
+    Suspend and resume a PulseAudio sink, which restarts its hardware stream.
+
+    Clears a sound card whose DMA has stalled (seen with snd_ctxfi) while the sink still
+    reports RUNNING. Returns True when both pactl calls succeeded.
+
+    :param sink_name: Name of the (ALSA) sink to restart.
+    """
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    pactl_bin = shutil.which("pactl")
+    if not pactl_bin or not sink_name:
+        return False
+    env = dict(os.environ)
+    pulse_server = _get_pulse_server()
+    if pulse_server:
+        env["PULSE_SERVER"] = pulse_server
+    for state in ("1", "0"):
+        result = subprocess.run(  # noqa: S603
+            [pactl_bin, "suspend-sink", sink_name, state],
+            capture_output=True,
+            timeout=5,
+            env=env,
+            check=False,
+        )
+        if result.returncode != 0:
+            return False
+    return True
+
+
 def enumerate_pa_sinks() -> list[dict[str, Any]]:
     """
     Enumerate stereo-capable PulseAudio sinks via pactl JSON output.
