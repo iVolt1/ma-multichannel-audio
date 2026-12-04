@@ -207,6 +207,39 @@ async def test_configured_pair_sinks(mass: MusicAssistant) -> None:
     assert player.flow_mode is False
 
 
+async def test_two_instances(mass: MusicAssistant) -> None:
+    """Two instances on one surround sink with other pair sinks get a player each."""
+    other = {
+        "sink_front_stereo": "Surround",
+        "sink_center_sub": "Center",
+        "sink_rear_stereo": "Front",
+    }
+    with _system():
+        first = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+        second = await _add_provider(mass, {"pa_sink_name": HDMI, **other})
+    assert first.protocol_id != second.protocol_id
+    assert second._pair_sinks == {"Surround": (0, 1), "Center": (2, 3), "Front": (4, 5)}
+    assert mass.players.get_protocol(first.protocol_id) is first
+    assert mass.players.get_protocol(second.protocol_id) is second
+
+
+async def test_duplicate_instance(mass: MusicAssistant) -> None:
+    """A second instance with the same sinks registers no player of its own."""
+    with _system():
+        first = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+        step = await mass.config.setup_provider(DOMAIN)
+        assert step.result is not None
+        instance_id = step.result["instance_id"]
+        await mass.config.save_provider_config(
+            DOMAIN, {"pa_sink_name": HDMI, **PAIRS}, instance_id=instance_id
+        )
+        await asyncio.sleep(1)
+    provider = cast("Any", mass.get_provider(instance_id))
+    assert provider is not None
+    assert provider._player is None
+    assert mass.players.get_protocol(first.protocol_id) is first
+
+
 async def test_settings_texts(mass: MusicAssistant) -> None:
     """Labels and option titles of the settings resolve from strings.json."""
     with _system():
