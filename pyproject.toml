@@ -10,11 +10,12 @@ dependencies = []
 dev = [
   # the server version this provider is developed against: a release tag or a commit after the @;
   # change it and run `uv lock` to move to another
-  "music-assistant @ git+https://github.com/music-assistant/server@126c6d646ec14ee680e7051258e82dab0a09bac2",
+  "music-assistant @ git+https://github.com/music-assistant/server@2.11.0.dev2026120603",
   # the requirements of the server's Sendspin provider, which it starts at every boot; they follow
   # music_assistant/providers/sendspin/manifest.json of the server
-  "aiosendspin[server]==10.3.0",
+  "aiosendspin[server]==12.1.1",
   "av==19.0.2",
+  "soxr==1.1.0",
   "codespell==2.4.3",
   "mypy==2.3.0",
   "pre-commit==4.6.2",
