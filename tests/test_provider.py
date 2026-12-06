@@ -233,9 +233,18 @@ async def test_duplicate_instance(mass: MusicAssistant) -> None:
         await mass.config.save_provider_config(
             DOMAIN, {"pa_sink_name": HDMI, **PAIRS}, instance_id=instance_id
         )
-        await asyncio.sleep(1)
-    provider = cast("Any", mass.get_provider(instance_id))
-    assert provider is not None
+        # Wait for the instance reloaded with these settings to finish loading.
+        for _ in range(200):
+            provider = cast("Any", mass.get_provider(instance_id))
+            if (
+                provider
+                and provider.config.get_value("pa_sink_name") == HDMI
+                and provider.initialized.is_set()
+            ):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("the second instance did not load")
     assert provider._player is None
     assert mass.players.get_protocol(first.protocol_id) is first
 
