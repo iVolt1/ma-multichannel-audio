@@ -124,6 +124,11 @@ def _system(*, pulse: bool = True, bit_depth: int = 32) -> Iterator[None]:
         patch.object(prov_mod.ctypes, "CDLL", cdll),
         patch.object(prov_mod, "_query_sink_format", return_value=(192000, bit_depth, 8)),
         patch.object(prov_mod, "_derive_card_name", return_value=None),
+        patch.object(
+            prov_mod,
+            "enumerate_pa_sinks",
+            return_value=[{"pa_sink_name": HDMI, "name": "HDMI Surround 7.1"}],
+        ),
     ):
         yield
 
@@ -217,6 +222,11 @@ async def test_two_instances(mass: MusicAssistant) -> None:
     with _system():
         first = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
         second = await _add_provider(mass, {"pa_sink_name": HDMI, **other})
+    # each player is named after its instance and shows the sink it plays to; the first
+    # was the only instance when it registered, so its name has no number until a restart
+    assert first._attr_name == "Multichannel Audio Out (5.1)"
+    assert second._attr_name == "Multichannel Audio Out [2] (5.1)"
+    assert first._attr_device_info.model == "5.1 on HDMI Surround 7.1"
     assert first.protocol_id != second.protocol_id
     assert second._pair_sinks == {"Surround": (0, 1), "Center": (2, 3), "Front": (4, 5)}
     assert mass.players.get_protocol(first.protocol_id) is first

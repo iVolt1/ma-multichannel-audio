@@ -106,6 +106,23 @@ def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
     return min(matches, key=len)
 
 
+def _sink_description(sink_name: str) -> str:
+    """
+    Return the PulseAudio description of a sink, or its name when it has none.
+
+    :param sink_name: The PulseAudio name of the sink.
+    """
+    try:
+        sinks = enumerate_pa_sinks()
+    except Exception as err:  # noqa: BLE001 - the description only labels the player
+        LOGGER.debug("Could not enumerate PulseAudio sinks: %s", err)
+        return sink_name
+    return next(
+        (str(s["name"]) for s in sinks if s.get("pa_sink_name") == sink_name and s.get("name")),
+        sink_name,
+    )
+
+
 class MultiChannelAudioProvider(PlayerProvider):
     """Player provider that streams multichannel audio via stereo PA remap sink pairs."""
 
@@ -204,6 +221,7 @@ class MultiChannelAudioProvider(PlayerProvider):
             )
             return
         self.logger.info("Auto-detected stereo pair sink prefix: %s", card_name)
+        sink_description = await self.mass.loop.run_in_executor(None, _sink_description, sink_name)
 
         if self.mass.players.get_protocol(player_id):
             self.logger.error(
@@ -217,7 +235,8 @@ class MultiChannelAudioProvider(PlayerProvider):
             provider=self,
             player_id=player_id,
             card_name=card_name,
-            display_name=self.config.name or f"Multichannel Audio ({layout})",
+            display_name=self.config.name or f"{self.default_name} ({layout})",
+            model_name=f"{layout} on {sink_description}",
             channels=channels,
             layout=layout,
             sample_rate=sample_rate,

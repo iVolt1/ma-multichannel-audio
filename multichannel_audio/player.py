@@ -134,6 +134,7 @@ class MultiChannelPlayer(PlayerProtocol):
         channel_map: str = CHANNEL_MAP_FLAC,
         custom_channel_map: str = "",
         pair_sink_names: dict[str, str] | None = None,
+        model_name: str | None = None,
     ) -> None:
         """
         Initialize the Multichannel Audio player.
@@ -150,6 +151,8 @@ class MultiChannelPlayer(PlayerProtocol):
         :param custom_channel_map: Custom flat index string when channel_map='custom'.
         :param pair_sink_names: Explicit PA sink per pair name (e.g. 'front_stereo'),
             used instead of the '<card_name>_<pair>' remap sink names.
+        :param model_name: What the player plays to, shown under its name; the display
+            name when not given.
         """
         super().__init__(provider, player_id)
         self._attr_type = PlayerType.PLAYER
@@ -162,7 +165,7 @@ class MultiChannelPlayer(PlayerProtocol):
             PlayerFeature.PAUSE,
         }
         self._attr_device_info = DeviceInfo(
-            model=display_name,
+            model=model_name or display_name,
             manufacturer="Multichannel Audio",
         )
         self._attr_device_info.add_identifier(IdentifierType.UUID, player_id)

@@ -31,8 +31,11 @@ Add **Multichannel Audio Out** in Music Assistant under Settings > Players, then
 | Channel map | FLAC / PCM standard for almost all files; DVD / AC3 if center and LFE come out swapped. |
 | Front, Center / LFE, Rear, Side sinks | The remap sink that plays each channel pair. Leave them all on Auto-detect if your remap sinks are named `<prefix>_front_stereo`, `<prefix>_center_sub`, `<prefix>_rear_stereo` and `<prefix>_side_stereo`. |
 
-The provider adds one player, named after the provider instance if you gave it a name, or
-**Multichannel Audio (5.1)** or **(7.1)** otherwise.
+The provider adds one player, named after the provider instance if you gave it a name.
+Otherwise it takes the instance's default name and the layout, such as
+**Multichannel Audio Out [2] (7.1)**, so each player matches its instance on the settings pages.
+Under the name, the player shows the layout and the sink it plays to, such as
+**7.1 on Creative X-Fi Analog Surround 7.1**.
 
 For more than one surround setup, add **Multichannel Audio Out** again: each instance has its own
 settings and adds its own player. Two instances can use the same surround sink as long as their
