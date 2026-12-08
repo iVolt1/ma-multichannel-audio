@@ -289,7 +289,11 @@ class MultiChannelPlayer(PlayerProtocol):
         self._paused = False
         self.update_state()
         self._playback_task = self.mass.create_task(
-            self._playback_loop(url, source_channels, seek_position)
+            # ffmpeg reads a local file itself; have it lay the file out on the player's own layout
+            # This way, 4.0, 5.0, 5.1 and 7.1 sources all land on the right pairs with one map
+            self._playback_loop(
+                url, self.channels if file_path else source_channels, seek_position
+            )
         )
 
     async def stop(self) -> None:
