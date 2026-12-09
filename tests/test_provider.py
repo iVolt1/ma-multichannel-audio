@@ -365,6 +365,50 @@ async def test_stop_does_not_drain(mass: MusicAssistant, surround_file: Path) ->
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize("stop_after", [0, 0.4])
+async def test_starts_next_item_at_end(
+    mass: MusicAssistant, surround_file: Path, stop_after: float
+) -> None:
+    """On a server with playback methods, an item that ends starts the next one; a stop not."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    queue = MagicMock(queue_id="q")
+    queue.current_item.queue_item_id = "qi"
+    play_index = AsyncMock()
+    FakeSink.realtime = bool(stop_after)
+    try:
+        with (
+            patch(f"{MODULE}.player._PLAYBACK_METHOD", MagicMock()),
+            patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
+            patch.object(mass.player_queues, "get_active_queue", return_value=queue),
+            patch.object(
+                mass.player_queues,
+                "get_item",
+                return_value=_queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
+            ),
+            patch.object(
+                mass.player_queues, "get_next_item", return_value=MagicMock(queue_item_id="next")
+            ),
+            patch.object(mass.player_queues, "play_index", play_index),
+        ):
+            await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", source_id="q"))
+            if stop_after:
+                await asyncio.sleep(stop_after)
+                await player.stop()
+            for _ in range(200):
+                await asyncio.sleep(0.05)
+                if player._playback_task is None:
+                    break
+            await asyncio.sleep(0.1)
+    finally:
+        FakeSink.realtime = False
+    if stop_after:
+        play_index.assert_not_called()
+    else:
+        play_index.assert_awaited_once_with("q", "next")
+
+
+@needs_ffmpeg
 async def test_resume_at_end_starts_over(mass: MusicAssistant, surround_file: Path) -> None:
     """A resume at the end of a file that already played out starts it from the beginning."""
     with _system():
