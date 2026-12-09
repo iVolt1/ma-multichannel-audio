@@ -170,6 +170,9 @@ class MultiChannelPlayer(PlayerProtocol):
             PlayerFeature.VOLUME_MUTE,
             PlayerFeature.PAUSE,
         }
+        if _PLAYBACK_METHOD is not None:
+            # the player queue method plays on into the open streams, without a gap
+            self._attr_supported_features.add(PlayerFeature.ENQUEUE)
         self._attr_device_info = DeviceInfo(
             model=model_name or display_name,
             manufacturer="Multichannel Audio",
@@ -195,6 +198,9 @@ class MultiChannelPlayer(PlayerProtocol):
 
         self._playback_task: asyncio.Task[None] | None = None
         self._paused = False
+        # the next queue item the queue handed over, and the pending switch to it
+        self._next_media: PlayerMedia | None = None
+        self._switch_handle: asyncio.TimerHandle | None = None
 
     @property
     def needs_poll(self) -> bool:
@@ -232,12 +238,16 @@ class MultiChannelPlayer(PlayerProtocol):
 
         @property
         def playback_methods(self) -> set[Any]:
-            """Return track by track only: play_media must see each item to open its file."""
-            return {_PLAYBACK_METHOD.TRACK_BY_TRACK}
+            """
+            Return track by track and the player queue, which plays an album without gaps.
+
+            The continuous stream is left out: play_media must see each item to open its file.
+            """
+            return {_PLAYBACK_METHOD.TRACK_BY_TRACK, _PLAYBACK_METHOD.PLAYER_QUEUE}
 
         @property
         def default_playback_method(self) -> Any:
-            """Return track by track, the only method this player offers."""
+            """Return track by track, unless the user picks the player queue for gapless."""
             return _PLAYBACK_METHOD.TRACK_BY_TRACK
 
         @property
@@ -255,74 +265,22 @@ class MultiChannelPlayer(PlayerProtocol):
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY_MEDIA command."""
         await self._stop_playback()
-        source_channels = 2
-        file_path: str | None = None
-        seek_position = 0.0
-        try:
-            queue = (
-                self.mass.player_queues.get_active_queue(self.player.player_id)
-                if self.player
-                else None
-            )
-            item = None
-            if queue and media.queue_item_id:
-                item = self.mass.player_queues.get_item(queue.queue_id, media.queue_item_id)
-            sd = item.streamdetails if item else None
-            self.logger.debug(
-                "play_media: queue_item_id=%s item_found=%s sd_present=%s",
-                media.queue_item_id,
-                item is not None,
-                sd is not None,
-            )
-            if sd:
-                self.logger.debug(
-                    "streamdetails: stream_type=%s path=%s channels=%d sample_rate=%d",
-                    sd.stream_type,
-                    sd.path,
-                    sd.audio_format.channels,
-                    sd.audio_format.sample_rate,
-                )
-                # MA folds anything wider than stereo down to 2 channels before it reaches
-                # a player, so a multichannel local file is read straight from disk instead
-                if (
-                    sd.stream_type == StreamType.LOCAL_FILE
-                    and isinstance(sd.path, str)
-                    and sd.audio_format.channels > 2
-                ):
-                    file_path = sd.path
-                    source_channels = sd.audio_format.channels
-                    seek_position = float(sd.seek_position or 0)
-                    if sd.duration and seek_position >= sd.duration:
-                        # a resume at or past the end (the track already played out)
-                        # would play nothing: start the file from the beginning
-                        self.logger.debug(
-                            "Seek %.1fs is at or past the end (%ss); starting from 0",
-                            seek_position,
-                            sd.duration,
-                        )
-                        seek_position = 0.0
-        except Exception as err:  # noqa: BLE001 - fall back to MA's stream URL
-            self.logger.debug("Could not read streamdetails: %s", err)
-        if file_path:
-            url = file_path
-            self.logger.info(
-                "Starting multichannel playback from file %s (%dch, seek %.1fs)",
-                file_path,
-                source_channels,
-                seek_position,
-            )
-        else:
-            url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-            self.logger.info("Starting multichannel playback from %s", url)
+        url, channels, seek_position = await self._resolve_source(media)
         self._attr_current_media = media
         self._attr_playback_state = PlaybackState.PLAYING
         self._paused = False
         self.update_state()
         self._playback_task = self.mass.create_task(
-            # ffmpeg reads a local file itself; have it lay the file out on the player's own layout
-            # This way, 4.0, 5.0, 5.1 and 7.1 sources all land on the right pairs with one map
-            self._playback_loop(url, self.channels if file_path else source_channels, seek_position)
+            self._playback_loop(url, channels, seek_position)
         )
+
+    async def enqueue_next_media(self, media: PlayerMedia) -> None:
+        """
+        Hold the next queue item, to play on into the open streams once the current one ends.
+
+        :param media: The queue item that follows the one playing now.
+        """
+        self._next_media = media
 
     async def stop(self) -> None:
         """Handle STOP command."""
@@ -477,104 +435,124 @@ class MultiChannelPlayer(PlayerProtocol):
                 self.sample_rate,
                 self.bit_depth,
             )
-            # resolve_stream_url's CONF_OUTPUT_CODEC resolution is non-deterministic
-            # across player (re)registration/restart cycles — sometimes it resolves
-            # to our intended explicit PCM string (sometimes even with the wrong
-            # rate/channels params), and sometimes it falls all the way back to
-            # plain "flac". We can't assume either outcome; we have to look at what
-            # the URL actually says was served. Forcing ContentType.UNKNOWN here
-            # makes ffmpeg auto-probe undeclared multichannel PCM and reject it
-            # outright ("Invalid data found", returncode=183); forcing PCM
-            # unconditionally (as before) makes ffmpeg silently misread genuine
-            # FLAC-compressed bytes as raw PCM samples, producing hissy static
-            # instead of music. So: parse the real extension/codec MA put in the
-            # URL and only force explicit PCM params when MA is actually serving
-            # PCM; otherwise let ffmpeg auto-probe (it correctly identifies FLAC,
-            # AAC, MP3, etc. from the byte stream on its own).
-            url_fmt_str = url.rsplit(".", 1)[-1] if "." in url.rsplit("/", 1)[-1] else ""
-            url_content_type = ContentType.try_parse(url_fmt_str)
-            if url_content_type.is_pcm():
-                # MA is serving raw PCM — declare the real format explicitly so
-                # ffmpeg doesn't have to (and can't reliably) probe it from
-                # undeclared multichannel bytes.
-                actual_input_format = AudioFormat(
-                    content_type=ContentType.from_bit_depth(self.bit_depth),
-                    sample_rate=self.sample_rate,
-                    bit_depth=self.bit_depth,
-                    channels=source_channels,
+            pending_media: PlayerMedia | None = None
+            while True:
+                # resolve_stream_url's CONF_OUTPUT_CODEC resolution is non-deterministic
+                # across player (re)registration/restart cycles — sometimes it resolves
+                # to our intended explicit PCM string (sometimes even with the wrong
+                # rate/channels params), and sometimes it falls all the way back to
+                # plain "flac". We can't assume either outcome; we have to look at what
+                # the URL actually says was served. Forcing ContentType.UNKNOWN here
+                # makes ffmpeg auto-probe undeclared multichannel PCM and reject it
+                # outright ("Invalid data found", returncode=183); forcing PCM
+                # unconditionally (as before) makes ffmpeg silently misread genuine
+                # FLAC-compressed bytes as raw PCM samples, producing hissy static
+                # instead of music. So: parse the real extension/codec MA put in the
+                # URL and only force explicit PCM params when MA is actually serving
+                # PCM; otherwise let ffmpeg auto-probe (it correctly identifies FLAC,
+                # AAC, MP3, etc. from the byte stream on its own).
+                url_fmt_str = url.rsplit(".", 1)[-1] if "." in url.rsplit("/", 1)[-1] else ""
+                url_content_type = ContentType.try_parse(url_fmt_str)
+                if url_content_type.is_pcm():
+                    # MA is serving raw PCM — declare the real format explicitly so
+                    # ffmpeg doesn't have to (and can't reliably) probe it from
+                    # undeclared multichannel bytes.
+                    actual_input_format = AudioFormat(
+                        content_type=ContentType.from_bit_depth(self.bit_depth),
+                        sample_rate=self.sample_rate,
+                        bit_depth=self.bit_depth,
+                        channels=source_channels,
+                    )
+                else:
+                    # MA is serving a compressed/encoded format (flac, aac, mp3, ...) —
+                    # let ffmpeg auto-probe and decode it normally, same as MA's own
+                    # internal pipeline does for the source file itself.
+                    actual_input_format = AudioFormat(content_type=ContentType.UNKNOWN)
+                self.logger.debug(
+                    "Resolved stream format from URL: url_content_type=%s -> input_format=%s",
+                    url_content_type,
+                    actual_input_format.content_type,
                 )
-            else:
-                # MA is serving a compressed/encoded format (flac, aac, mp3, ...) —
-                # let ffmpeg auto-probe and decode it normally, same as MA's own
-                # internal pipeline does for the source file itself.
-                actual_input_format = AudioFormat(content_type=ContentType.UNKNOWN)
-            self.logger.debug(
-                "Resolved stream format from URL: url_content_type=%s -> input_format=%s",
-                url_content_type,
-                actual_input_format.content_type,
-            )
-            ffmpeg_proc = FFMpeg(
-                audio_input=url,
-                input_format=actual_input_format,
-                output_format=output_format,
-                extra_input_args=["-ss", f"{seek_position:.3f}"] if seek_position else None,
-                extra_output_args=["-flush_packets", "1"],
-                collect_log_history=True,
-            )
-            await ffmpeg_proc.start()
-            self.logger.debug(
-                "ffmpeg started: pid=%s chunk_size=%d",
-                ffmpeg_proc.proc.pid if ffmpeg_proc.proc else None,
-                chunk_size,
-            )
-
-            first_chunk = True
-            clock_started = False
-            ct_val: str = ""
-            is_float = False
-            first_demux_logged = False
-            async for chunk in ffmpeg_proc.iter_chunked(chunk_size):
-                if first_chunk:
-                    ct_val = str(output_format.content_type.value).lower()
-                    is_float = "f32" in ct_val or "float" in ct_val
-                    self.logger.debug(
-                        "First PCM chunk: len=%d channels=%d content_type=%s",
-                        len(chunk),
-                        source_channels,
-                        output_format.content_type,
-                    )
-                    first_chunk = False
-
-                # hold the chunk while paused; dropping it would skip audio on resume
-                while self._paused:  # noqa: ASYNC110 - a 50 ms poll while paused is enough
-                    await asyncio.sleep(0.05)
-
-                pcm = self._apply_software_volume(chunk)
-                if not first_demux_logged:
-                    first_demux_logged = True
-                    self.logger.debug(
-                        "First demux: pair_sinks=%s streams=%s source_channels=%d",
-                        list(self._pair_sinks.keys()),
-                        list(streams.keys()),
-                        source_channels,
-                    )
-                write = self.mass.loop.run_in_executor(
-                    None, self._demux_and_write_all, pcm, streams, is_float, source_channels
+                ffmpeg_proc = FFMpeg(
+                    audio_input=url,
+                    input_format=actual_input_format,
+                    output_format=output_format,
+                    extra_input_args=["-ss", f"{seek_position:.3f}"] if seek_position else None,
+                    extra_output_args=["-flush_packets", "1"],
+                    collect_log_history=True,
                 )
-                await self._await_write(write)
-                if not clock_started and streams:
-                    # elapsed is reported relative to the start of this stream (the queue
-                    # adds the item's seek_position itself). The first write is only heard
-                    # once the PA buffer ahead of it has played out, so start the clock
-                    # that far behind; the reported position is clamped at 0 meanwhile.
-                    clock_started = True
-                    latency = await self.mass.loop.run_in_executor(
-                        None, next(iter(streams.values())).get_latency
+                await ffmpeg_proc.start()
+                self.logger.debug(
+                    "ffmpeg started: pid=%s chunk_size=%d",
+                    ffmpeg_proc.proc.pid if ffmpeg_proc.proc else None,
+                    chunk_size,
+                )
+
+                first_chunk = True
+                clock_started = False
+                ct_val: str = ""
+                is_float = False
+                first_demux_logged = False
+                async for chunk in ffmpeg_proc.iter_chunked(chunk_size):
+                    if first_chunk:
+                        ct_val = str(output_format.content_type.value).lower()
+                        is_float = "f32" in ct_val or "float" in ct_val
+                        self.logger.debug(
+                            "First PCM chunk: len=%d channels=%d content_type=%s",
+                            len(chunk),
+                            source_channels,
+                            output_format.content_type,
+                        )
+                        first_chunk = False
+
+                    # hold the chunk while paused; dropping it would skip audio on resume
+                    while self._paused:  # noqa: ASYNC110 - a 50 ms poll while paused is enough
+                        await asyncio.sleep(0.05)
+
+                    pcm = self._apply_software_volume(chunk)
+                    if not first_demux_logged:
+                        first_demux_logged = True
+                        self.logger.debug(
+                            "First demux: pair_sinks=%s streams=%s source_channels=%d",
+                            list(self._pair_sinks.keys()),
+                            list(streams.keys()),
+                            source_channels,
+                        )
+                    write = self.mass.loop.run_in_executor(
+                        None, self._demux_and_write_all, pcm, streams, is_float, source_channels
                     )
-                    self.logger.debug("PA stream latency at start: %.3fs", latency)
-                    self._attr_elapsed_time = -latency
-                    self._attr_elapsed_time_last_updated = time.time()
-                    self.update_state()
+                    await self._await_write(write)
+                    if not clock_started and streams:
+                        # elapsed is reported relative to the start of this stream (the queue
+                        # adds the item's seek_position itself). The first write is only heard
+                        # once the PA buffer ahead of it has played out, so start the clock
+                        # that far behind; the reported position is clamped at 0 meanwhile.
+                        clock_started = True
+                        latency = await self.mass.loop.run_in_executor(
+                            None, next(iter(streams.values())).get_latency
+                        )
+                        self.logger.debug("PA stream latency at start: %.3fs", latency)
+                        self._attr_elapsed_time = -latency
+                        self._attr_elapsed_time_last_updated = time.time()
+                        self.update_state()
+                    if pending_media is not None and streams:
+                        # the next item is heard once what the streams still hold of the one
+                        # before has played out: switch the reported item at that moment
+                        latency = await self.mass.loop.run_in_executor(
+                            None, next(iter(streams.values())).get_latency
+                        )
+                        self._switch_handle = self.mass.loop.call_later(
+                            latency, self._switch_media, pending_media
+                        )
+                        pending_media = None
+
+                # play on into the open streams when the queue handed over its next item
+                await ffmpeg_proc.close()
+                handover = await self._take_enqueued_item(media, source_channels)
+                if handover is None:
+                    break
+                media, url, seek_position = handover
+                pending_media = media
 
             # the source has ended: let every pair play out what PA still buffers before
             # the streams are freed (freeing discards it) and IDLE moves the queue on
@@ -602,6 +580,9 @@ class MultiChannelPlayer(PlayerProtocol):
                 with suppress(Exception):
                     await self.mass.loop.run_in_executor(None, stream.close)
                 self.logger.debug("Closed PA stream for %s", sink_name)
+            if self._switch_handle is not None:
+                self._switch_handle.cancel()
+                self._switch_handle = None
             self._attr_playback_state = PlaybackState.IDLE
             self._attr_current_media = None
             self.update_state()
@@ -609,6 +590,125 @@ class MultiChannelPlayer(PlayerProtocol):
                 self._playback_task = None
             if played_to_end and media is not None and _PLAYBACK_METHOD is not None:
                 self.mass.create_task(self._play_next_item(media))
+
+    async def _resolve_source(self, media: PlayerMedia) -> tuple[str, int, float]:
+        """
+        Return what ffmpeg reads for a queue item, the channel count it delivers and the seek.
+
+        :param media: The queue item to play.
+        """
+        source_channels = 2
+        file_path: str | None = None
+        seek_position = 0.0
+        queue = None
+        try:
+            queue = (
+                self.mass.player_queues.get_active_queue(self.player.player_id)
+                if self.player
+                else None
+            )
+            item = None
+            if queue and media.queue_item_id:
+                item = self.mass.player_queues.get_item(queue.queue_id, media.queue_item_id)
+            sd = item.streamdetails if item else None
+            self.logger.debug(
+                "play_media: queue_item_id=%s item_found=%s sd_present=%s",
+                media.queue_item_id,
+                item is not None,
+                sd is not None,
+            )
+            if sd:
+                self.logger.debug(
+                    "streamdetails: stream_type=%s path=%s channels=%d sample_rate=%d",
+                    sd.stream_type,
+                    sd.path,
+                    sd.audio_format.channels,
+                    sd.audio_format.sample_rate,
+                )
+                # MA folds anything wider than stereo down to 2 channels before it reaches
+                # a player, so a multichannel local file is read straight from disk instead
+                if (
+                    sd.stream_type == StreamType.LOCAL_FILE
+                    and isinstance(sd.path, str)
+                    and sd.audio_format.channels > 2
+                ):
+                    file_path = sd.path
+                    source_channels = sd.audio_format.channels
+                    seek_position = float(sd.seek_position or 0)
+                    if sd.duration and seek_position >= sd.duration:
+                        # a resume at or past the end (the track already played out)
+                        # would play nothing: start the file from the beginning
+                        self.logger.debug(
+                            "Seek %.1fs is at or past the end (%ss); starting from 0",
+                            seek_position,
+                            sd.duration,
+                        )
+                        seek_position = 0.0
+        except Exception as err:  # noqa: BLE001 - fall back to MA's stream URL
+            self.logger.debug("Could not read streamdetails: %s", err)
+        if not file_path:
+            url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+            self.logger.info("Starting multichannel playback from %s", url)
+            return url, source_channels, seek_position
+        self.logger.info(
+            "Starting multichannel playback from file %s (%dch, seek %.1fs)",
+            file_path,
+            source_channels,
+            seek_position,
+        )
+        if queue and media.queue_item_id and _PLAYBACK_METHOD is not None:
+            # MA's stream reports the items it serves; a file read from disk is reported
+            # here, so the queue loads the details of the item after it in time
+            self.mass.player_queues.track_loaded_in_buffer(queue.queue_id, media.queue_item_id)
+        # ffmpeg reads a local file itself; have it lay the file out on the player's own layout
+        # This way, 4.0, 5.0, 5.1 and 7.1 sources all land on the right pairs with one map
+        return file_path, self.channels, seek_position
+
+    async def _take_enqueued_item(
+        self, media: PlayerMedia | None, channels: int
+    ) -> tuple[PlayerMedia, str, float] | None:
+        """
+        Return the queue item handed over to follow the given one, when it can play on.
+
+        It plays on into the open streams when it still follows that item in the queue and
+        delivers the same channel count; otherwise the streams are closed and it starts anew.
+
+        :param media: The queue item that just ended.
+        :param channels: The channel count the open streams were opened for.
+        """
+        next_media, self._next_media = self._next_media, None
+        if next_media is None or media is None or media.queue_item_id is None or not self.player:
+            return None
+        queue = self.mass.player_queues.get_active_queue(self.player.player_id)
+        expected = (
+            self.mass.player_queues.get_next_item(queue.queue_id, media.queue_item_id)
+            if queue and media.source_id == queue.queue_id
+            else None
+        )
+        if expected is None or expected.queue_item_id != next_media.queue_item_id:
+            return None
+        url, next_channels, seek_position = await self._resolve_source(next_media)
+        if next_channels != channels:
+            self.logger.debug(
+                "Next item delivers %d channels, not %d: reopening the streams",
+                next_channels,
+                channels,
+            )
+            return None
+        self.logger.debug("Playing on into the next item without a gap: %s", expected.name)
+        return next_media, url, seek_position
+
+    def _switch_media(self, media: PlayerMedia) -> None:
+        """
+        Report the given queue item as playing, from its start.
+
+        :param media: The queue item that is heard from now on.
+        """
+        self._switch_handle = None
+        self._attr_current_media = media
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
 
     async def _play_next_item(self, media: PlayerMedia) -> None:
         """

@@ -390,6 +390,7 @@ async def test_starts_next_item_at_end(
                 mass.player_queues, "get_next_item", return_value=MagicMock(queue_item_id="next")
             ),
             patch.object(mass.player_queues, "play_index", play_index),
+            patch.object(mass.player_queues, "track_loaded_in_buffer"),
         ):
             await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", source_id="q"))
             if stop_after:
@@ -406,6 +407,93 @@ async def test_starts_next_item_at_end(
         play_index.assert_not_called()
     else:
         play_index.assert_awaited_once_with("q", "next")
+
+
+async def _play_queue(
+    mass: MusicAssistant, player: Any, items: dict[str, Any], next_id: str
+) -> tuple[AsyncMock, MagicMock]:
+    """
+    Play item "qi" of a queue with the given items, hand over next_id, and wait for the end.
+
+    Returns the mocks of play_index and track_loaded_in_buffer.
+    """
+    queue = MagicMock(queue_id="q")
+    queue.current_item.queue_item_id = "qi"
+    play_index = AsyncMock()
+    loaded = MagicMock()
+    FakeSink.received.clear()
+    FakeSink.events.clear()
+    with (
+        patch(f"{MODULE}.player._PLAYBACK_METHOD", MagicMock()),
+        patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
+        patch.object(mass.player_queues, "get_active_queue", return_value=queue),
+        patch.object(mass.player_queues, "get_item", side_effect=lambda _q, i: items[i]),
+        patch.object(
+            mass.player_queues,
+            "get_next_item",
+            return_value=MagicMock(queue_item_id=next_id, name=next_id),
+        ),
+        patch.object(mass.player_queues, "play_index", play_index),
+        patch.object(mass.player_queues, "track_loaded_in_buffer", loaded),
+        patch.object(mass.streams, "resolve_stream_url", AsyncMock(return_value="http://x/s.flac")),
+    ):
+        await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", source_id="q"))
+        await player.enqueue_next_media(PlayerMedia(uri="y", queue_item_id="qi2", source_id="q"))
+        for _ in range(400):
+            await asyncio.sleep(0.05)
+            if player._playback_task is None:
+                break
+        await asyncio.sleep(0.1)
+    return play_index, loaded
+
+
+@needs_ffmpeg
+async def test_plays_on_into_enqueued_item(mass: MusicAssistant, surround_file: Path) -> None:
+    """An enqueued file plays on into the open streams: no drain or close between the two."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    item = _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6)
+    switched: list[str | None] = []
+    original = player._switch_media
+
+    def _switch_media(media: PlayerMedia) -> None:
+        switched.append(media.queue_item_id)
+        original(media)
+
+    FakeSink.realtime = True
+    try:
+        with patch.object(player, "_switch_media", side_effect=_switch_media):
+            play_index, loaded = await _play_queue(mass, player, {"qi": item, "qi2": item}, "qi2")
+    finally:
+        FakeSink.realtime = False
+    _assert_pairs(player.sample_rate, 4.0)
+    # each sink drained and closed once, at the end of the second item
+    for sink in TONES:
+        assert [action for s, action in FakeSink.events if s == sink] == ["drain", "close"], sink
+    assert switched == ["qi2"]
+    assert [c.args for c in loaded.call_args_list] == [("q", "qi"), ("q", "qi2")]
+    play_index.assert_not_called()
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("next_id", ["qi2", "other"])
+async def test_reopens_for_another_item(
+    mass: MusicAssistant, surround_file: Path, next_id: str
+) -> None:
+    """
+    A handed over item that delivers other channels, or no longer follows, starts anew.
+
+    The streams play out and close, and the queue's next item starts through play_index.
+    """
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    items = {
+        "qi": _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
+        "qi2": _queue_item(StreamType.HTTP, None, 2),
+    }
+    play_index, _ = await _play_queue(mass, player, items, next_id)
+    _assert_pairs(player.sample_rate, 2.0)
+    play_index.assert_awaited_once_with("q", next_id)
 
 
 @needs_ffmpeg
