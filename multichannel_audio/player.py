@@ -8,7 +8,7 @@ import logging
 import time
 import uuid
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from music_assistant_models.enums import (
@@ -22,6 +22,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import DeviceInfo
 
+from music_assistant import constants as ma_constants
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -81,6 +82,11 @@ def _parse_custom_map(
         f"{card_name}_{suffix}": (indices[i * 2], indices[i * 2 + 1])
         for i, suffix in enumerate(suffixes)
     }
+
+
+# a server from 2.11 on plays a queue by the playback method its player offers; an older one
+# has none and moves the queue on when the player goes idle
+_PLAYBACK_METHOD: Any = getattr(ma_constants, "PlaybackMethod", None)
 
 
 def _build_pair_sinks(
@@ -215,10 +221,34 @@ class MultiChannelPlayer(PlayerProtocol):
         """
         return [(self.sample_rate, self.bit_depth)]
 
-    @property
-    def requires_flow_mode(self) -> bool:
-        """Return False: play_media must see each queue item to open its source file."""
-        return False
+    if _PLAYBACK_METHOD is None:
+
+        @property
+        def requires_flow_mode(self) -> bool:
+            """Return False: play_media must see each queue item to open its source file."""
+            return False
+
+    else:
+
+        @property
+        def playback_methods(self) -> set[Any]:
+            """Return track by track only: play_media must see each item to open its file."""
+            return {_PLAYBACK_METHOD.TRACK_BY_TRACK}
+
+        @property
+        def default_playback_method(self) -> Any:
+            """Return track by track, the only method this player offers."""
+            return _PLAYBACK_METHOD.TRACK_BY_TRACK
+
+        @property
+        def requests_next_item(self) -> bool:
+            """
+            Return True: the player starts the next item itself when one ended.
+
+            The queue only moves on by itself after an item that went out through its own
+            stream, and a multichannel file is read straight from disk instead.
+            """
+            return True
 
     # --- MA mandatory player interface ---
 
@@ -417,6 +447,8 @@ class MultiChannelPlayer(PlayerProtocol):
 
         streams: dict[str, PASimpleStream] = {}
         ffmpeg_proc: FFMpeg | None = None
+        media = self._attr_current_media
+        played_to_end = False
         try:
             for sink_name, (left_idx, right_idx) in self._pair_sinks.items():
                 if left_idx >= source_channels or right_idx >= source_channels:
@@ -547,6 +579,7 @@ class MultiChannelPlayer(PlayerProtocol):
             await asyncio.gather(
                 *(self.mass.loop.run_in_executor(None, s.drain) for s in streams.values())
             )
+            played_to_end = True
 
         except asyncio.CancelledError:
             pass
@@ -572,6 +605,33 @@ class MultiChannelPlayer(PlayerProtocol):
             self.update_state()
             if self._playback_task is asyncio.current_task():
                 self._playback_task = None
+            if played_to_end and media is not None and _PLAYBACK_METHOD is not None:
+                self.mass.create_task(self._play_next_item(media))
+
+    async def _play_next_item(self, media: PlayerMedia) -> None:
+        """
+        Start the next item of the queue after the given one played to its end.
+
+        Nothing happens when the queue moved on meanwhile or has no next item.
+
+        :param media: The queue item that played to its end.
+        """
+        if self.player is None:
+            return
+        queue = self.mass.player_queues.get_active_queue(self.player.player_id)
+        if (
+            queue is None
+            or queue.current_item is None
+            or media.queue_item_id is None
+            or media.source_id != queue.queue_id
+            or media.queue_item_id != queue.current_item.queue_item_id
+        ):
+            return
+        next_item = self.mass.player_queues.get_next_item(queue.queue_id, media.queue_item_id)
+        if next_item is None:
+            return
+        self.logger.debug("Item ended, playing the next one: %s", next_item.name)
+        await self.mass.player_queues.play_index(queue.queue_id, next_item.queue_item_id)
 
     def _demux_and_write_all(  # noqa: C901
         self,
