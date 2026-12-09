@@ -30,7 +30,7 @@
     },
     "custom_channel_map": {
       "label": "Custom channel map (index pairs)",
-      "description": "Only used when 'Custom' is selected above. Flat comma-separated indices for each sink pair in order: front_stereo, center_sub, rear_stereo[, side_stereo]. Example FLAC 5.1: 0,1,2,3,4,5  —  DVD 5.1: 0,1,3,2,4,5"
+      "description": "Only used when Custom is selected above. Which channel of the stream each speaker pair plays: two numbers per pair (its left and right), comma-separated, in the order Front, Center/Sub, Rear and, for 7.1, Side. That is 6 numbers for 5.1 and 8 for 7.1. Channels count from 0 in the standard order: 0 front left, 1 front right, 2 center, 3 LFE, 4 and 5 rear (surround) left and right, 6 and 7 side left and right. Examples for 5.1: standard 0,1,2,3,4,5; center and LFE swapped 0,1,3,2,4,5; front left and right swapped 1,0,2,3,4,5. A list that is too short or holds anything but numbers is ignored, and the FLAC / PCM standard map is used."
     },
     "sink_front_stereo": {
       "label": "Front L/R sink",
