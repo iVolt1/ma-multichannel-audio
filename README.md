@@ -44,8 +44,9 @@ pair sinks differ.
 ## Good to know
 
 - Seek, pause and the progress bar work for files read directly.
-- An album plays without gaps when the player's **Playback method** setting is **Player queue**:
-  the next track plays on into the open sinks. The default, **Track by track**, leaves a short gap
+- An album plays without gaps when the player's **Playback method** setting (in its **Generic**
+  settings) is **Track by track, queued on the player**: the next track plays on into the open
+  sinks. The default, **Track by track, started by Music Assistant**, leaves a short gap
   between tracks. A track with a different channel count than the one before, such as a stereo
   track after a 5.1 file, always starts after a short gap. This needs a server with playback
   methods (the 2.11 nightlies on); an older server plays track by track.
