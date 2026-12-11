@@ -142,15 +142,21 @@ class MultiChannelAudioProvider(PlayerProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
+        self._player = None
+        # only a PulseAudio sink needs the PulseAudio client library: a new instance that
+        # has none yet can still be set to AirPlay receivers on a server without it
+        if self.config.get_value(CONF_OUTPUT_TYPE) == OUTPUT_AIRPLAY or not self.config.get_value(
+            CONF_PA_SINK_NAME
+        ):
+            return
         try:
             ctypes.CDLL("libpulse-simple.so.0")
         except OSError as err:
             msg = (
                 "PulseAudio client library (libpulse-simple.so.0) not found: "
-                "this provider needs a server with PulseAudio access"
+                "output to PulseAudio sinks needs a server with PulseAudio access"
             )
             raise SetupFailedError(msg) from err
-        self._player = None
 
     async def loaded_in_mass(self) -> None:
         """Handle provider fully loaded in Music Assistant."""

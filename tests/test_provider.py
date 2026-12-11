@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 from music_assistant_models.config_entries import ConfigValueOption
 from music_assistant_models.enums import ProviderTier, StreamType
-from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.mass import MusicAssistant
@@ -281,9 +280,26 @@ async def test_settings_texts(mass: MusicAssistant) -> None:
 
 
 async def test_without_pulseaudio(mass: MusicAssistant) -> None:
-    """Without libpulse the provider reports a handled setup error."""
-    with _system(pulse=False), pytest.raises(MusicAssistantError, match="PulseAudio"):
-        await mass.config.setup_provider(DOMAIN)
+    """
+    Without libpulse a PulseAudio sink reports a handled setup error.
+
+    A new instance still sets up, so it can be set to AirPlay receivers instead.
+    """
+    with _system(pulse=False):
+        step = await mass.config.setup_provider(DOMAIN)
+        assert step.result is not None
+        instance_id = step.result["instance_id"]
+        assert mass.get_provider(instance_id) is not None
+        await mass.config.save_provider_config(
+            DOMAIN, {"pa_sink_name": HDMI}, instance_id=instance_id
+        )
+        for _ in range(100):
+            if mass.get_provider(instance_id) is None:
+                break
+            await asyncio.sleep(0.05)
+    assert mass.get_provider(instance_id) is None
+    config = await mass.config.get_provider_config(instance_id)
+    assert "PulseAudio" in str(config.last_error)
 
 
 async def test_routing(mass: MusicAssistant) -> None:
