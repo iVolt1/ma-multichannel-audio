@@ -3,6 +3,8 @@ Stand-in for cliairplay: records its arguments, commands and audio, and reports 
 
     fake_cliairplay.py <output dir> <label> ... --cmdpipe <path> ... <address>
 
+A label ending in "!fail" turns the connection down, as a receiver does a protocol it lacks.
+
 Audio is read from stdin only after ACTION=START, at the pace it would play (44.1 kHz 16-bit
 stereo), into <label>.pcm; commands go to <label>.cmds. ACTION=STOP ends the process.
 """
@@ -15,6 +17,10 @@ from pathlib import Path
 
 out = Path(sys.argv[1])
 label = sys.argv[2]
+if label.endswith("!fail"):
+    # a receiver that turns this protocol down, as shairport-sync does AirPlay 2 with NTP
+    sys.stdout.write('[STATUS] error code=connect_failed http=400 detail="session SETUP"\n')
+    sys.exit(1)
 cmd_path = Path(sys.argv[sys.argv.index("--cmdpipe") + 1])
 (out / f"{label}.args").write_text("\n".join(sys.argv[3:]))
 started = threading.Event()

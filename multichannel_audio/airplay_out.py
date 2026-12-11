@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -95,28 +96,62 @@ def _txt_records(discovery_info: Any) -> str:
     )
 
 
-def choose_protocol(player: Any) -> str:
+def candidate_protocols(player: Any) -> list[str]:
     """
-    Return the cliairplay --protocol for an AirPlay player: AirPlay 2 unless it cannot.
+    Return the cliairplay --protocol values to try for an AirPlay player, best first.
 
-    AirPlay 1 (RAOP) when the receiver offers no AirPlay 2, or its Streaming mode setting
-    in Music Assistant is AirPlay 1; the AirPlay 2 compatibility flow where Music Assistant
-    picks it (a shairport-sync receiver on this host).
+    AirPlay 2 with NTP timing first, then the AirPlay 2 compatibility flow (shairport-sync
+    takes AirPlay 2 only with PTP timing, which belongs to the AirPlay provider's clock
+    daemon), then AirPlay 1 (RAOP). A receiver without AirPlay 2, or whose Streaming mode
+    setting in Music Assistant is AirPlay 1, gets AirPlay 1 only; one set to the
+    compatibility mode starts there.
 
     :param player: The AirPlay player (protocol) of Music Assistant's AirPlay provider.
     """
     mode = str(getattr(player, "streaming_mode", "") or "")
-    protocol = getattr(player, "protocol", None)
-    airplay2 = getattr(protocol, "name", "") == "AIRPLAY2"
+    raop = ["raop"] if player.raop_discovery_info is not None else []
+    airplay2 = getattr(getattr(player, "protocol", None), "name", "") == "AIRPLAY2"
     if not airplay2 or mode == STREAMING_MODE_RAOP or player.airplay_discovery_info is None:
-        return "raop"
+        return ["raop"]
     if mode == STREAMING_MODE_AP2_COMPAT:
-        return "airplay2-compat"
-    return "airplay2"
+        return ["airplay2-compat", *raop]
+    return ["airplay2", "airplay2-compat", *raop]
 
 
-async def build_cli_args(
-    mass: MusicAssistant, player: Any, sample_rate: int, bit_depth: int, volume: int
+def connect_first(
+    attempts: list[tuple[str, list[str]]], name: str, logger: logging.Logger = LOGGER
+) -> tuple[str, AirPlayOutput]:
+    """
+    Start a sender with each argument list in turn and return the first that connects.
+
+    :param attempts: (protocol, cliairplay arguments) to try, best first.
+    :param name: Name of the output, for the log.
+    :param logger: Logger to report to.
+    :raises AirPlayOutputError: When none connects.
+    """
+    error = AirPlayOutputError(f"{name}: nothing to try")
+    for protocol, args in attempts:
+        output = AirPlayOutput(args, name, logger)
+        try:
+            output.wait_connected()
+        except AirPlayOutputError as err:
+            output.close()
+            error = err
+            logger.info("AirPlay output %s did not connect with %s: %s", name, protocol, err)
+            continue
+        logger.info("AirPlay output %s plays %s", name, protocol)
+        return protocol, output
+    raise error
+
+
+async def build_cli_args(  # noqa: PLR0913
+    mass: MusicAssistant,
+    player: Any,
+    protocol: str,
+    *,
+    sample_rate: int,
+    bit_depth: int,
+    volume: int,
 ) -> list[str]:
     """
     Return the cliairplay arguments that play stereo PCM on an AirPlay player.
@@ -125,11 +160,11 @@ async def build_cli_args(
 
     :param mass: The Music Assistant instance.
     :param player: The AirPlay player (protocol) of Music Assistant's AirPlay provider.
+    :param protocol: The cliairplay --protocol, one of candidate_protocols(player).
     :param sample_rate: Sample rate of the PCM written to stdin.
     :param bit_depth: Bit depth of the PCM written to stdin.
     :param volume: Volume (0-100) the receiver starts at.
     """
-    protocol = choose_protocol(player)
     airplay_info = player.airplay_discovery_info
     raop_info = player.raop_discovery_info
     args = [
@@ -303,16 +338,19 @@ class AirPlayOutput:
         self._eof.wait(self.lead + 5)
 
     def close(self) -> None:
-        """Stop the sender and free its command pipe."""
+        """Stop the sender and free its pipes."""
         if self._proc.poll() is None:
             self.command(ACTION="STOP")
-            if self._proc.stdin is not None and not self._proc.stdin.closed:
+        if self._proc.stdin is not None and not self._proc.stdin.closed:
+            with suppress(OSError):
                 self._proc.stdin.close()
-            try:
-                self._proc.wait(3)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(3)
+        try:
+            self._proc.wait(3)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(3)
+        if self._proc.stdout is not None:
+            self._proc.stdout.close()
         if self._cmd_fd is not None:
             os.close(self._cmd_fd)
             self._cmd_fd = None

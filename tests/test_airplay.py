@@ -59,51 +59,68 @@ def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
 
 
 @pytest.mark.parametrize(
-    ("airplay2", "mode", "protocol"),
+    ("airplay2", "mode", "protocols"),
     [
-        (True, "auto", "airplay2"),
-        (True, "ap2_compat", "airplay2-compat"),
-        (True, "raop", "raop"),
-        (False, "auto", "raop"),
+        (True, "auto", ["airplay2", "airplay2-compat", "raop"]),
+        (True, "ap2_compat", ["airplay2-compat", "raop"]),
+        (True, "raop", ["raop"]),
+        (False, "auto", ["raop"]),
     ],
 )
-async def test_cli_args(mass: MusicAssistant, *, airplay2: bool, mode: str, protocol: str) -> None:
-    """AirPlay 2 with NTP timing unless the receiver only offers, or is set to, AirPlay 1."""
+async def test_protocols_and_cli_args(
+    mass: MusicAssistant, *, airplay2: bool, mode: str, protocols: list[str]
+) -> None:
+    """AirPlay 2 first, unless the receiver only offers, or is set to, AirPlay 1."""
     from music_assistant.providers.multichannel_audio.airplay_out import (  # noqa: PLC0415
         build_cli_args,
+        candidate_protocols,
     )
 
-    with (
-        patch(f"{MODULE}.airplay_out.cli_binary", return_value="cliairplay"),
-        patch.object(mass.streams, "get_source_ip", AsyncMock(return_value=None), create=True),
-    ):
-        args = await build_cli_args(
-            mass, _receiver("Front", airplay2=airplay2, mode=mode), 44100, 16, 40
-        )
-    assert args[0] == "cliairplay"
-    assert args[args.index("--protocol") + 1] == protocol
-    assert args[-1] == "192.168.1.60"
-    assert ("--timing" in args) == (protocol == "airplay2")
-    assert "--ptp-shared" not in args
-    assert args[args.index("--samplerate") + 1] == "44100"
-    assert args[args.index("--volume") + 1] == "40"
-    if protocol == "raop":
-        assert args[args.index("--port") + 1] == "5001"
-        assert "--encrypt" in args
-    else:
-        assert args[args.index("--port") + 1] == "7001"
-        assert args[args.index("--hostname") + 1] == "Front.local"
-        assert "--encrypt" not in args
+    receiver = _receiver("Front", airplay2=airplay2, mode=mode)
+    assert candidate_protocols(receiver) == protocols
+    for protocol in protocols:
+        with (
+            patch(f"{MODULE}.airplay_out.cli_binary", return_value="cliairplay"),
+            patch.object(mass.streams, "get_source_ip", AsyncMock(return_value=None), create=True),
+        ):
+            args = await build_cli_args(
+                mass, receiver, protocol, sample_rate=44100, bit_depth=16, volume=40
+            )
+        assert args[0] == "cliairplay"
+        assert args[args.index("--protocol") + 1] == protocol
+        assert args[-1] == "192.168.1.60"
+        assert ("--timing" in args) == (protocol == "airplay2")
+        assert "--ptp-shared" not in args
+        assert args[args.index("--samplerate") + 1] == "44100"
+        assert args[args.index("--volume") + 1] == "40"
+        if protocol == "raop":
+            assert args[args.index("--port") + 1] == "5001"
+            assert "--encrypt" in args
+        else:
+            assert args[args.index("--port") + 1] == "7001"
+            assert args[args.index("--hostname") + 1] == "Front.local"
+            assert "--encrypt" not in args
 
 
-async def _play_on_receivers(
-    mass: MusicAssistant, player: Any, surround_file: Path, tmp_path: Path, pause_at: float = 0
+async def _play_on_receivers(  # noqa: PLR0913
+    mass: MusicAssistant,
+    player: Any,
+    surround_file: Path,
+    tmp_path: Path,
+    *,
+    pause_at: float = 0,
+    turned_down: frozenset[str] = frozenset(),
 ) -> None:
-    """Play a 5.1 file on the receivers through the fake sender and wait for the end."""
+    """
+    Play a 5.1 file on the receivers through the fake sender and wait for the end.
+
+    The receivers turn down the protocols in turned_down.
+    """
     receivers = {name: _receiver(name) for name in RECEIVERS}
 
-    async def fake_cli_args(_mass: Any, receiver: Any, *_args: Any) -> list[str]:
-        return [sys.executable, str(FAKE_CLI), str(tmp_path), receiver.name, receiver.address]
+    async def fake_cli_args(_mass: Any, receiver: Any, protocol: str, **_: Any) -> list[str]:
+        label = f"{receiver.name}!fail" if protocol in turned_down else receiver.name
+        return [sys.executable, str(FAKE_CLI), str(tmp_path), label, receiver.address]
 
     with (
         patch(f"{MODULE}.airplay_out.build_cli_args", fake_cli_args),
@@ -163,6 +180,21 @@ async def test_pause_and_resume_reach_receivers(
             name,
             commands,
         )
+        pcm = _decode((tmp_path / f"{name}.pcm").read_bytes(), 16)
+        assert abs(len(pcm) / 44100 - 2.0) < 0.05, (name, len(pcm) / 44100)
+
+
+@needs_ffmpeg
+async def test_falls_back_to_the_next_protocol(
+    mass: MusicAssistant, surround_file: Path, tmp_path: Path
+) -> None:
+    """A receiver that turns down AirPlay 2 with NTP plays the compatibility flow."""
+    player = await _add_provider(mass, AIRPLAY_CONFIG)
+    await _play_on_receivers(
+        mass, player, surround_file, tmp_path, turned_down=frozenset({"airplay2"})
+    )
+    assert player._airplay_protocols == dict.fromkeys(RECEIVERS, "airplay2-compat")
+    for name in RECEIVERS:
         pcm = _decode((tmp_path / f"{name}.pcm").read_bytes(), 16)
         assert abs(len(pcm) / 44100 - 2.0) < 0.05, (name, len(pcm) / 44100)
 

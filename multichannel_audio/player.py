@@ -203,6 +203,8 @@ class MultiChannelPlayer(PlayerProtocol):
         self._playback_task: asyncio.Task[None] | None = None
         self._paused = False
         self._airplay = airplay
+        # the protocol each AirPlay receiver connected with, tried first the next time
+        self._airplay_protocols: dict[str, str] = {}
         # the outputs of the playback that runs, so pause and resume can command them
         self._outputs: dict[str, Any] = {}
         # the next queue item the queue handed over, and the pending switch to it
@@ -815,41 +817,66 @@ class MultiChannelPlayer(PlayerProtocol):
         """
         Start a sender for every pair on its AirPlay receiver, all at one start instant.
 
+        Each receiver tries its protocols best first, starting from the one that connected
+        last time.
+
         :param source_channels: Channel count of the PCM the pairs are taken from.
         :raises AirPlayOutputError: When a receiver is gone or does not connect; the
             senders already started are closed.
         """
-        from .airplay_out import AirPlayOutput, build_cli_args  # noqa: PLC0415
+        from .airplay_out import (  # noqa: PLC0415
+            AirPlayOutput,
+            build_cli_args,
+            candidate_protocols,
+            connect_first,
+        )
 
-        outputs: dict[str, AirPlayOutput] = {}
-        try:
-            for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
-                if left_idx >= source_channels or right_idx >= source_channels:
-                    continue
-                airplay_player = self._airplay_player(protocol_id)
-                args = await build_cli_args(
-                    self.mass,
-                    airplay_player,
-                    self.sample_rate,
-                    self.bit_depth,
-                    int(getattr(airplay_player, "volume_level", None) or 50),
-                )
-                outputs[protocol_id] = await self.mass.loop.run_in_executor(
-                    None,
-                    functools.partial(
-                        AirPlayOutput, args, airplay_player.display_name, self.logger
-                    ),
-                )
-            await asyncio.gather(
-                *(
-                    self.mass.loop.run_in_executor(None, output.wait_connected)
-                    for output in outputs.values()
-                )
+        attempts: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
+        for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
+            if left_idx >= source_channels or right_idx >= source_channels:
+                continue
+            airplay_player = self._airplay_player(protocol_id)
+            protocols = candidate_protocols(airplay_player)
+            if (known := self._airplay_protocols.get(protocol_id)) in protocols:
+                protocols = protocols[protocols.index(known) :]
+            volume = int(getattr(airplay_player, "volume_level", None) or 50)
+            attempts[protocol_id] = (
+                airplay_player.display_name,
+                [
+                    (
+                        protocol,
+                        await build_cli_args(
+                            self.mass,
+                            airplay_player,
+                            protocol,
+                            sample_rate=self.sample_rate,
+                            bit_depth=self.bit_depth,
+                            volume=volume,
+                        ),
+                    )
+                    for protocol in protocols
+                ],
             )
-        except BaseException:
+        results = await asyncio.gather(
+            *(
+                self.mass.loop.run_in_executor(
+                    None, connect_first, protocol_attempts, name, self.logger
+                )
+                for name, protocol_attempts in attempts.values()
+            ),
+            return_exceptions=True,
+        )
+        outputs: dict[str, AirPlayOutput] = {}
+        errors: list[BaseException] = []
+        for protocol_id, result in zip(attempts, results, strict=True):
+            if isinstance(result, BaseException):
+                errors.append(result)
+                continue
+            self._airplay_protocols[protocol_id], outputs[protocol_id] = result
+        if errors:
             for output in outputs.values():
                 await self.mass.loop.run_in_executor(None, output.close)
-            raise
+            raise errors[0]
         start_at_ms = int(time.time() * 1000) + AIRPLAY_START_LEAD_MS
         for output in outputs.values():
             await self.mass.loop.run_in_executor(None, output.start, start_at_ms)
