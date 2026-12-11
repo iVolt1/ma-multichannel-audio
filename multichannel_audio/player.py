@@ -835,6 +835,7 @@ class MultiChannelPlayer(PlayerProtocol):
 
         shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
         attempts: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
+        volumes: dict[str, int] = {}
         for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
             if left_idx >= source_channels or right_idx >= source_channels:
                 continue
@@ -843,6 +844,7 @@ class MultiChannelPlayer(PlayerProtocol):
             if (known := self._airplay_protocols.get(protocol_id)) in protocols:
                 protocols = protocols[protocols.index(known) :]
             volume = int(getattr(airplay_player, "volume_level", None) or 50)
+            volumes[protocol_id] = volume
             attempts[protocol_id] = (
                 airplay_player.display_name,
                 [
@@ -880,6 +882,14 @@ class MultiChannelPlayer(PlayerProtocol):
             for output in outputs.values():
                 await self.mass.loop.run_in_executor(None, output.close)
             raise errors[0]
+        # an AirPlay 2 receiver takes its level from a volume command, not from the
+        # connection, and some ignore the first one: send it before the start and again
+        # 2 seconds later, as the AirPlay provider does
+        for protocol_id, output in outputs.items():
+            output.command(VOLUME=volumes[protocol_id])
+            self.mass.loop.call_later(
+                2, functools.partial(output.command, VOLUME=volumes[protocol_id])
+            )
         start_at_ms = int(time.time() * 1000) + AIRPLAY_START_LEAD_MS
         for output in outputs.values():
             await self.mass.loop.run_in_executor(None, output.start, start_at_ms)

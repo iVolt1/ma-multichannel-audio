@@ -40,6 +40,7 @@ def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
         address="192.168.1.60",
         streaming_mode=mode,
         device_password=None,
+        volume_level=40,
     )
     player.name = name
     player.protocol.name = "AIRPLAY2" if airplay2 else "RAOP"
@@ -162,8 +163,10 @@ async def test_plays_pairs_on_receivers(
         got = (_peak_hz(middle[:, 0], 44100), _peak_hz(middle[:, 1], 44100))
         assert all(abs(g - e) < 5 for g, e in zip(got, expected, strict=True)), (name, got)
         commands = (tmp_path / f"{name}.cmds").read_text().splitlines()
-        assert commands[1:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
-        starts.add(commands[0])
+        # the volume goes before the start and again 2 seconds after it
+        assert commands[0] == commands[3] == "VOLUME=40", (name, commands)
+        assert commands[2:3] + commands[4:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
+        starts.add(commands[1])
     assert len(starts) == 1
     assert starts.pop().startswith("START_UNIX_MS=")
 
@@ -176,7 +179,11 @@ async def test_pause_and_resume_reach_receivers(
     player = await _add_provider(mass, AIRPLAY_CONFIG)
     await _play_on_receivers(mass, player, surround_file, tmp_path, pause_at=1.0)
     for name in RECEIVERS:
-        commands = (tmp_path / f"{name}.cmds").read_text().splitlines()
+        commands = [
+            line
+            for line in (tmp_path / f"{name}.cmds").read_text().splitlines()
+            if not line.startswith("VOLUME=")
+        ]
         assert commands[1:] == ["ACTION=START", "ACTION=PAUSE", "ACTION=PLAY", "ACTION=STOP"], (
             name,
             commands,
