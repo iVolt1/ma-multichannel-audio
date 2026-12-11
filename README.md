@@ -6,7 +6,8 @@ speakers.
 
 Music Assistant mixes every source down to stereo before it reaches a player. For multichannel
 files from your local library, this provider reads the file itself and sends each channel pair
-(front, center/LFE, surround, side) to its own PulseAudio stereo sink. Everything else (stereo
+(front, center/LFE, surround, side) to its own PulseAudio stereo sink, or to its own AirPlay
+receiver. Everything else (stereo
 files, radio, streaming services) plays through Music Assistant's normal stream on the front pair.
 
 ## What you need
@@ -36,6 +37,26 @@ Otherwise it takes the instance's default name and the layout, such as
 **Multichannel Audio Out [2] (7.1)**, so each player matches its instance on the settings pages.
 Under the name, the player shows the layout and the sink it plays to, such as
 **7.1 on Creative X-Fi Analog Surround 7.1**.
+
+### On AirPlay receivers
+
+Instead of PulseAudio sinks, each channel pair can play on its own AirPlay receiver, such as a
+HomePod, an AirPlay speaker or a shairport-sync zone. Set **Output** to **AirPlay receivers**,
+pick the channel layout and channel map as above, and pick an AirPlay player for every pair the
+layout uses (Front, Center / LFE, Rear and, for 7.1, Side), a different one for each pair. The
+receivers must be AirPlay players in Music Assistant.
+
+- Each pair plays through Music Assistant's own AirPlay sender (cliairplay), and all of them start
+  at one shared instant, so the receivers play in step.
+- A receiver plays AirPlay 2 with NTP timing, unless it only offers AirPlay 1 or its
+  **Streaming mode** setting in Music Assistant is AirPlay 1 (RAOP); a shairport-sync receiver on
+  this host plays the AirPlay 2 compatibility flow, as Music Assistant's own AirPlay does.
+- The receivers get 44.1 kHz 16-bit, as from Music Assistant's own AirPlay.
+- Receivers differ in how late they play: to line them up, use each receiver's own latency
+  offset where it has one, such as `audio_backend_latency_offset_in_seconds` in shairport-sync.
+- While this player plays to a receiver, do not play to the same receiver from elsewhere: as with
+  an iPhone, the last sender takes it over.
+- One instance plays either to PulseAudio sinks or to AirPlay receivers, not to both.
 
 For more than one surround setup, add **Multichannel Audio Out** again: each instance has its own
 settings and adds its own player. Two instances can use the same surround sink as long as their

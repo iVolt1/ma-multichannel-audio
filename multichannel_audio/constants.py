@@ -94,6 +94,30 @@ PAIR_SINK_CONF_KEYS: dict[str, str] = {
     "side_stereo": CONF_SINK_SIDE,
 }
 
+# Output type: PulseAudio sinks on this host, or AirPlay receivers (one per stereo pair)
+CONF_OUTPUT_TYPE = "output_type"
+OUTPUT_PULSEAUDIO = "pulseaudio"
+OUTPUT_AIRPLAY = "airplay"
+
+CONF_AIRPLAY_FRONT = "airplay_front_stereo"
+CONF_AIRPLAY_CENTER = "airplay_center_sub"
+CONF_AIRPLAY_REAR = "airplay_rear_stereo"
+CONF_AIRPLAY_SIDE = "airplay_side_stereo"
+
+# Pair name -> config key holding the AirPlay player (protocol id) that plays it
+PAIR_AIRPLAY_CONF_KEYS: dict[str, str] = {
+    "front_stereo": CONF_AIRPLAY_FRONT,
+    "center_sub": CONF_AIRPLAY_CENTER,
+    "rear_stereo": CONF_AIRPLAY_REAR,
+    "side_stereo": CONF_AIRPLAY_SIDE,
+}
+
+# AirPlay receivers take 44.1 kHz 16-bit, the format Music Assistant's own AirPlay sends
+AIRPLAY_SAMPLE_RATE = 44100
+AIRPLAY_BIT_DEPTH = 16
+# How far ahead the shared start instant lies, so every receiver is connected and buffered
+AIRPLAY_START_LEAD_MS = 2500
+
 # Defaults
 DEFAULT_PLAYER_VOLUME = 25
 DEFAULT_SAMPLE_RATE = 48000

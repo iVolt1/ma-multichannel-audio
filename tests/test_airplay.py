@@ -1,0 +1,180 @@
+"""Tests for channel pairs played on AirPlay receivers."""
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from music_assistant_models.enums import StreamType
+
+from music_assistant.mass import MusicAssistant
+from music_assistant.models.player import PlayerMedia
+from tests.test_provider import (
+    MODULE,
+    _add_provider,
+    _decode,
+    _peak_hz,
+    _queue_item,
+    needs_ffmpeg,
+    surround_file_fixture,  # noqa: F401 - the surround_file fixture
+)
+
+FAKE_CLI = Path(__file__).with_name("fake_cliairplay.py")
+# one AirPlay receiver per pair of a 5.1 file, and the tones it should play
+RECEIVERS = {"apfront": (200, 300), "apcenter": (500, 700), "apsurround": (1100, 1300)}
+AIRPLAY_CONFIG: dict[str, Any] = {
+    "output_type": "airplay",
+    "airplay_front_stereo": "apfront",
+    "airplay_center_sub": "apcenter",
+    "airplay_rear_stereo": "apsurround",
+}
+
+
+def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
+    """Return a stand-in AirPlay player as Music Assistant's AirPlay provider has it."""
+    player = MagicMock(
+        available=True,
+        display_name=name,
+        address="192.168.1.60",
+        streaming_mode=mode,
+        device_password=None,
+    )
+    player.name = name
+    player.protocol.name = "AIRPLAY2" if airplay2 else "RAOP"
+    player.airplay_discovery_info = (
+        MagicMock(port=7001, server=f"{name}.local", decoded_properties={"features": "0x1"})
+        if airplay2
+        else None
+    )
+    player.raop_discovery_info = MagicMock(
+        port=5001, decoded_properties={"et": "0,1", "md": "0,1,2"}
+    )
+    player.raop_discovery_info.name = f"ABCDEF@{name}"
+    player.get_setup_value.return_value = None
+    player.settings.get_value.return_value = True
+    player.device_info.ip_address = "192.168.1.60"
+    return player
+
+
+@pytest.mark.parametrize(
+    ("airplay2", "mode", "protocol"),
+    [
+        (True, "auto", "airplay2"),
+        (True, "ap2_compat", "airplay2-compat"),
+        (True, "raop", "raop"),
+        (False, "auto", "raop"),
+    ],
+)
+async def test_cli_args(mass: MusicAssistant, *, airplay2: bool, mode: str, protocol: str) -> None:
+    """AirPlay 2 with NTP timing unless the receiver only offers, or is set to, AirPlay 1."""
+    from music_assistant.providers.multichannel_audio.airplay_out import (  # noqa: PLC0415
+        build_cli_args,
+    )
+
+    with (
+        patch(f"{MODULE}.airplay_out.cli_binary", return_value="cliairplay"),
+        patch.object(mass.streams, "get_source_ip", AsyncMock(return_value=None), create=True),
+    ):
+        args = await build_cli_args(
+            mass, _receiver("Front", airplay2=airplay2, mode=mode), 44100, 16, 40
+        )
+    assert args[0] == "cliairplay"
+    assert args[args.index("--protocol") + 1] == protocol
+    assert args[-1] == "192.168.1.60"
+    assert ("--timing" in args) == (protocol == "airplay2")
+    assert "--ptp-shared" not in args
+    assert args[args.index("--samplerate") + 1] == "44100"
+    assert args[args.index("--volume") + 1] == "40"
+    if protocol == "raop":
+        assert args[args.index("--port") + 1] == "5001"
+        assert "--encrypt" in args
+    else:
+        assert args[args.index("--port") + 1] == "7001"
+        assert args[args.index("--hostname") + 1] == "Front.local"
+        assert "--encrypt" not in args
+
+
+async def _play_on_receivers(
+    mass: MusicAssistant, player: Any, surround_file: Path, tmp_path: Path, pause_at: float = 0
+) -> None:
+    """Play a 5.1 file on the receivers through the fake sender and wait for the end."""
+    receivers = {name: _receiver(name) for name in RECEIVERS}
+
+    async def fake_cli_args(_mass: Any, receiver: Any, *_args: Any) -> list[str]:
+        return [sys.executable, str(FAKE_CLI), str(tmp_path), receiver.name, receiver.address]
+
+    with (
+        patch(f"{MODULE}.airplay_out.build_cli_args", fake_cli_args),
+        patch.object(mass.players, "get_protocol", side_effect=receivers.get),
+        patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
+        patch.object(
+            mass.player_queues,
+            "get_item",
+            return_value=_queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
+        ),
+    ):
+        await player.play_media(PlayerMedia(uri="x", queue_item_id="qi"))
+        if pause_at:
+            await asyncio.sleep(pause_at)
+            await player.pause()
+            await asyncio.sleep(0.5)
+            await player.play()
+        for _ in range(300):
+            await asyncio.sleep(0.05)
+            if player._playback_task is None:
+                break
+
+
+@needs_ffmpeg
+async def test_plays_pairs_on_receivers(
+    mass: MusicAssistant, surround_file: Path, tmp_path: Path
+) -> None:
+    """Each pair plays on its own receiver, all started at one instant, then stopped."""
+    player = await _add_provider(mass, AIRPLAY_CONFIG)
+    assert player.sample_rate == 44100
+    assert player.bit_depth == 16
+    await _play_on_receivers(mass, player, surround_file, tmp_path)
+    starts = set()
+    for name, expected in RECEIVERS.items():
+        pcm = _decode((tmp_path / f"{name}.pcm").read_bytes(), 16)
+        assert abs(len(pcm) / 44100 - 2.0) < 0.05, (name, len(pcm) / 44100)
+        middle = pcm[len(pcm) // 4 : len(pcm) // 4 + 44100 // 4].astype(float)
+        got = (_peak_hz(middle[:, 0], 44100), _peak_hz(middle[:, 1], 44100))
+        assert all(abs(g - e) < 5 for g, e in zip(got, expected, strict=True)), (name, got)
+        commands = (tmp_path / f"{name}.cmds").read_text().splitlines()
+        assert commands[1:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
+        starts.add(commands[0])
+    assert len(starts) == 1
+    assert starts.pop().startswith("START_UNIX_MS=")
+
+
+@needs_ffmpeg
+async def test_pause_and_resume_reach_receivers(
+    mass: MusicAssistant, surround_file: Path, tmp_path: Path
+) -> None:
+    """Pause and resume are sent to every receiver."""
+    player = await _add_provider(mass, AIRPLAY_CONFIG)
+    await _play_on_receivers(mass, player, surround_file, tmp_path, pause_at=1.0)
+    for name in RECEIVERS:
+        commands = (tmp_path / f"{name}.cmds").read_text().splitlines()
+        assert commands[1:] == ["ACTION=START", "ACTION=PAUSE", "ACTION=PLAY", "ACTION=STOP"], (
+            name,
+            commands,
+        )
+        pcm = _decode((tmp_path / f"{name}.pcm").read_bytes(), 16)
+        assert abs(len(pcm) / 44100 - 2.0) < 0.05, (name, len(pcm) / 44100)
+
+
+async def test_needs_a_receiver_for_every_pair(mass: MusicAssistant) -> None:
+    """Without a receiver for every pair of the layout, no player is registered."""
+    step = await mass.config.setup_provider("multichannel_audio")
+    assert step.result is not None
+    instance_id = step.result["instance_id"]
+    config: dict[str, Any] = {**AIRPLAY_CONFIG, "airplay_rear_stereo": ""}
+    await mass.config.save_provider_config("multichannel_audio", config, instance_id=instance_id)
+    await asyncio.sleep(1)
+    provider: Any = mass.get_provider(instance_id)
+    assert provider is not None
+    assert provider._player is None
