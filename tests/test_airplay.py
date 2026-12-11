@@ -61,7 +61,7 @@ def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
 @pytest.mark.parametrize(
     ("airplay2", "mode", "protocols"),
     [
-        (True, "auto", ["airplay2", "airplay2-compat", "raop"]),
+        (True, "auto", ["airplay2-ptp", "airplay2", "airplay2-compat", "raop"]),
         (True, "ap2_compat", ["airplay2-compat", "raop"]),
         (True, "raop", ["raop"]),
         (False, "auto", ["raop"]),
@@ -77,7 +77,8 @@ async def test_protocols_and_cli_args(
     )
 
     receiver = _receiver("Front", airplay2=airplay2, mode=mode)
-    assert candidate_protocols(receiver) == protocols
+    assert candidate_protocols(receiver, shared_ptp=True) == protocols
+    assert candidate_protocols(receiver) == [p for p in protocols if p != "airplay2-ptp"]
     for protocol in protocols:
         with (
             patch(f"{MODULE}.airplay_out.cli_binary", return_value="cliairplay"),
@@ -87,10 +88,10 @@ async def test_protocols_and_cli_args(
                 mass, receiver, protocol, sample_rate=44100, bit_depth=16, volume=40
             )
         assert args[0] == "cliairplay"
-        assert args[args.index("--protocol") + 1] == protocol
         assert args[-1] == "192.168.1.60"
+        assert args[args.index("--protocol") + 1] == protocol.removesuffix("-ptp")
         assert ("--timing" in args) == (protocol == "airplay2")
-        assert "--ptp-shared" not in args
+        assert ("--ptp-shared" in args) == (protocol == "airplay2-ptp")
         assert args[args.index("--samplerate") + 1] == "44100"
         assert args[args.index("--volume") + 1] == "40"
         if protocol == "raop":

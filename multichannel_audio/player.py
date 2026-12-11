@@ -593,8 +593,10 @@ class MultiChannelPlayer(PlayerProtocol):
                 with suppress(Exception):
                     await ffmpeg_proc.close()
             for sink_name, stream in streams.items():
-                with suppress(Exception):
+                try:
                     await self.mass.loop.run_in_executor(None, stream.close)
+                except Exception as err:  # noqa: BLE001 - the other streams still need closing
+                    self.logger.debug("Could not close %s: %s", sink_name, err)
                 self.logger.debug("Closed PA stream for %s", sink_name)
             self._outputs = {}
             if self._switch_handle is not None:
@@ -831,12 +833,13 @@ class MultiChannelPlayer(PlayerProtocol):
             connect_first,
         )
 
+        shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
         attempts: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
         for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
             if left_idx >= source_channels or right_idx >= source_channels:
                 continue
             airplay_player = self._airplay_player(protocol_id)
-            protocols = candidate_protocols(airplay_player)
+            protocols = candidate_protocols(airplay_player, shared_ptp=shared_ptp)
             if (known := self._airplay_protocols.get(protocol_id)) in protocols:
                 protocols = protocols[protocols.index(known) :]
             volume = int(getattr(airplay_player, "volume_level", None) or 50)

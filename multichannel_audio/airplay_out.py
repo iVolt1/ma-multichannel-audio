@@ -36,6 +36,10 @@ CONNECT_TIMEOUT_S = 15.0
 # only there once that provider loaded, so they are repeated here)
 STREAMING_MODE_RAOP = "raop"
 STREAMING_MODE_AP2_COMPAT = "ap2_compat"
+# AirPlay 2 on the AirPlay provider's shared PTP clock: cliairplay --protocol airplay2 --ptp-shared
+AIRPLAY2_PTP = "airplay2-ptp"
+# status lines worth a line in the log at info level; the rest go to debug
+_REPORTED_STATUS = ("route", "started", "stopped", "receiver_closed", "replaced", "eof")
 CONF_ENCRYPTION = "encryption"
 CONF_AIRPLAY_CREDENTIALS = "airplay_credentials"
 CONF_RAOP_CREDENTIALS = "raop_credentials"
@@ -96,17 +100,18 @@ def _txt_records(discovery_info: Any) -> str:
     )
 
 
-def candidate_protocols(player: Any) -> list[str]:
+def candidate_protocols(player: Any, *, shared_ptp: bool = False) -> list[str]:
     """
-    Return the cliairplay --protocol values to try for an AirPlay player, best first.
+    Return the protocols to try for an AirPlay player, best first.
 
-    AirPlay 2 with NTP timing first, then the AirPlay 2 compatibility flow (shairport-sync
-    takes AirPlay 2 only with PTP timing, which belongs to the AirPlay provider's clock
-    daemon), then AirPlay 1 (RAOP). A receiver without AirPlay 2, or whose Streaming mode
-    setting in Music Assistant is AirPlay 1, gets AirPlay 1 only; one set to the
-    compatibility mode starts there.
+    AirPlay 2 timed by the AirPlay provider's shared PTP clock first (when it serves),
+    then AirPlay 2 with NTP timing, then the AirPlay 2 compatibility flow, then AirPlay 1
+    (RAOP). A receiver without AirPlay 2, or whose Streaming mode setting in Music
+    Assistant is AirPlay 1, gets AirPlay 1 only; one set to the compatibility mode starts
+    there.
 
     :param player: The AirPlay player (protocol) of Music Assistant's AirPlay provider.
+    :param shared_ptp: Whether the AirPlay provider's shared PTP clock serves now.
     """
     mode = str(getattr(player, "streaming_mode", "") or "")
     raop = ["raop"] if player.raop_discovery_info is not None else []
@@ -115,7 +120,8 @@ def candidate_protocols(player: Any) -> list[str]:
         return ["raop"]
     if mode == STREAMING_MODE_AP2_COMPAT:
         return ["airplay2-compat", *raop]
-    return ["airplay2", "airplay2-compat", *raop]
+    ptp = [AIRPLAY2_PTP] if shared_ptp else []
+    return [*ptp, "airplay2", "airplay2-compat", *raop]
 
 
 def connect_first(
@@ -156,11 +162,11 @@ async def build_cli_args(  # noqa: PLR0913
     """
     Return the cliairplay arguments that play stereo PCM on an AirPlay player.
 
-    They follow what the AirPlay provider passes for the same receiver, with NTP timing.
+    They follow what the AirPlay provider passes for the same receiver.
 
     :param mass: The Music Assistant instance.
     :param player: The AirPlay player (protocol) of Music Assistant's AirPlay provider.
-    :param protocol: The cliairplay --protocol, one of candidate_protocols(player).
+    :param protocol: One of candidate_protocols(player).
     :param sample_rate: Sample rate of the PCM written to stdin.
     :param bit_depth: Bit depth of the PCM written to stdin.
     :param volume: Volume (0-100) the receiver starts at.
@@ -170,7 +176,7 @@ async def build_cli_args(  # noqa: PLR0913
     args = [
         cli_binary(),
         "--protocol",
-        protocol,
+        "airplay2" if protocol == AIRPLAY2_PTP else protocol,
         "--dacp",
         secrets.token_hex(8).upper(),
         "--activeremote",
@@ -186,6 +192,8 @@ async def build_cli_args(  # noqa: PLR0913
     ]
     if protocol == "airplay2":
         args += ["--timing", "ntp"]
+    elif protocol == AIRPLAY2_PTP:
+        args += ["--ptp-shared"]
     if protocol != "raop":
         args += ["--port", str(airplay_info.port or 7000)]
         args += ["--name", str(getattr(player, "display_name", "") or player.name)]
@@ -342,7 +350,8 @@ class AirPlayOutput:
         if self._proc.poll() is None:
             self.command(ACTION="STOP")
         if self._proc.stdin is not None and not self._proc.stdin.closed:
-            with suppress(OSError):
+            # a write blocked in another thread can make the close itself fail
+            with suppress(OSError, ValueError):
                 self._proc.stdin.close()
         try:
             self._proc.wait(3)
@@ -367,7 +376,9 @@ class AirPlayOutput:
             line = raw.decode(errors="replace").strip()
             if not line.startswith("[STATUS]"):
                 continue
-            self._logger.debug("AirPlay output %s: %s", self.name, line)
+            kind = line.removeprefix("[STATUS]").split(maxsplit=1)[:1]
+            level = logging.INFO if kind and kind[0] in _REPORTED_STATUS else logging.DEBUG
+            self._logger.log(level, "AirPlay output %s: %s", self.name, line)
             if line.startswith("[STATUS] connected"):
                 self._connected.set()
             elif line.startswith("[STATUS] latency lead_ms="):
@@ -381,4 +392,5 @@ class AirPlayOutput:
         if not self._connected.is_set():
             self.error = self.error or f"exited with code {self._proc.wait()}"
             self._connected.set()
+        self._logger.debug("AirPlay output %s: sender output ended", self.name)
         self._eof.set()
