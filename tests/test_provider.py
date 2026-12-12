@@ -344,6 +344,36 @@ async def test_plays_each_pair(
 
 
 @needs_ffmpeg
+async def test_reports_file_processing(mass: MusicAssistant, surround_file: Path) -> None:
+    """A file read from disk is reported as decoded to the layout, unnormalized, without DSP."""
+    with _system(bit_depth=24):
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    item = _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6)
+    manager = MagicMock()
+    with (
+        patch.object(mass.streams, "audio_processing", manager, create=True),
+        patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
+        patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
+        patch.object(mass.player_queues, "get_item", return_value=item),
+    ):
+        await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", queue_session_id="s"))
+        await player.stop()
+    runtime = manager.update_item_runtime.call_args
+    assert runtime.args == ("q", "s", "qi")
+    assert runtime.kwargs["input_format"] is item.streamdetails.audio_format
+    assert runtime.kwargs["pcm_format"].bit_depth == 32
+    assert runtime.kwargs["pcm_format"].channels == 6
+    assert runtime.kwargs["normalization"].mode == "disabled"
+    output = manager.update_output.call_args
+    assert output.kwargs == {"queue_id": "q", "session_id": "s", "queue_item_id": "qi"}
+    details = output.args[1].output_details
+    assert details.dsp.state == "disabled"
+    assert details.output_format.bit_depth == 24
+    assert details.output_format.sample_rate == player.sample_rate
+    assert details.output_format.channels == 6
+
+
+@needs_ffmpeg
 async def test_pause_keeps_audio(mass: MusicAssistant, surround_file: Path) -> None:
     """A pause holds the audio and the elapsed time; nothing is skipped on resume."""
     with _system():
