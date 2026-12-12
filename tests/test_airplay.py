@@ -150,10 +150,15 @@ async def _play_on_receivers(  # noqa: PLR0913
 async def test_plays_pairs_on_receivers(
     mass: MusicAssistant, surround_file: Path, tmp_path: Path
 ) -> None:
-    """Each pair plays on its own receiver, all started at one instant, then stopped."""
+    """
+    Each pair plays on its own receiver, all started at one instant, then stopped.
+
+    The receivers play at the player's volume, so the audio itself is not scaled.
+    """
     player = await _add_provider(mass, AIRPLAY_CONFIG)
     assert player.sample_rate == 44100
     assert player.bit_depth == 16
+    await player.volume_set(60)
     await _play_on_receivers(mass, player, surround_file, tmp_path)
     starts = set()
     latest_ready_ms = 0
@@ -163,9 +168,11 @@ async def test_plays_pairs_on_receivers(
         middle = pcm[len(pcm) // 4 : len(pcm) // 4 + 44100 // 4].astype(float)
         got = (_peak_hz(middle[:, 0], 44100), _peak_hz(middle[:, 1], 44100))
         assert all(abs(g - e) < 5 for g, e in zip(got, expected, strict=True)), (name, got)
+        # the tones are at 1/8 of full scale: unscaled, not 60% of it
+        assert abs(middle).max() > 3700, (name, abs(middle).max())
         commands = (tmp_path / f"{name}.cmds").read_text().splitlines()
         # the volume goes before the start and again 2 seconds after it
-        assert commands[0] == commands[3] == "VOLUME=40", (name, commands)
+        assert commands[0] == commands[3] == "VOLUME=60", (name, commands)
         assert commands[2:3] + commands[4:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
         starts.add(commands[1])
         latest_ready_ms = max(latest_ready_ms, int((tmp_path / f"{name}.ready").read_text()))

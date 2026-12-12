@@ -326,14 +326,16 @@ class MultiChannelPlayer(PlayerProtocol):
     # --- Volume control ---
 
     async def volume_set(self, volume_level: int) -> None:
-        """Handle VOLUME_SET command. Volume applied via software PCM scaling."""
+        """Handle VOLUME_SET command: software PCM scaling, or the AirPlay receivers' volume."""
         self._attr_volume_level = volume_level
+        await self._command_outputs(VOLUME=self._receiver_volume())
         await self._save_state()
         self.update_state()
 
     async def volume_mute(self, muted: bool) -> None:  # noqa: FBT001 - signature set by Music Assistant
-        """Handle VOLUME_MUTE command. Mute applied via software PCM scaling."""
+        """Handle VOLUME_MUTE command: software PCM scaling, or the AirPlay receivers' volume."""
         self._attr_volume_muted = muted
+        await self._command_outputs(VOLUME=self._receiver_volume())
         await self._save_state()
         self.update_state()
 
@@ -837,7 +839,6 @@ class MultiChannelPlayer(PlayerProtocol):
 
         shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
         attempts: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
-        volumes: dict[str, int] = {}
         for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
             if left_idx >= source_channels or right_idx >= source_channels:
                 continue
@@ -845,8 +846,7 @@ class MultiChannelPlayer(PlayerProtocol):
             protocols = candidate_protocols(airplay_player, shared_ptp=shared_ptp)
             if (known := self._airplay_protocols.get(protocol_id)) in protocols:
                 protocols = protocols[protocols.index(known) :]
-            volume = int(getattr(airplay_player, "volume_level", None) or 50)
-            volumes[protocol_id] = volume
+            volume = self._receiver_volume()
             attempts[protocol_id] = (
                 airplay_player.display_name,
                 [
@@ -888,11 +888,9 @@ class MultiChannelPlayer(PlayerProtocol):
         # an AirPlay 2 receiver takes its level from a volume command, not from the
         # connection, and some ignore the first one: send it before the start and again
         # 2 seconds later, as the AirPlay provider does
-        for protocol_id, output in outputs.items():
-            output.command(VOLUME=volumes[protocol_id])
-            self.mass.loop.call_later(
-                2, functools.partial(output.command, VOLUME=volumes[protocol_id])
-            )
+        for output in outputs.values():
+            output.command(VOLUME=self._receiver_volume())
+            self.mass.loop.call_later(2, self._send_receiver_volume, output)
         # a receiver whose clock is not seated yet renders silence at the start instant,
         # so the start waits for the latest instant any receiver's clock can be used
         ready_at_ms = await asyncio.gather(
@@ -945,9 +943,24 @@ class MultiChannelPlayer(PlayerProtocol):
                 await self._playback_task
         self._playback_task = None
 
+    def _send_receiver_volume(self, output: Any) -> None:
+        """
+        Send the player's volume to one AirPlay sender.
+
+        :param output: The sender (an AirPlayOutput).
+        """
+        output.command(VOLUME=self._receiver_volume())
+
+    def _receiver_volume(self) -> int:
+        """Return the volume (0-100) every AirPlay receiver of this player plays at."""
+        if self._attr_volume_muted:
+            return 0
+        return int(self._attr_volume_level or 0)
+
     def _apply_software_volume(self, pcm_data: bytes) -> bytes:
         """Apply software volume scaling to s32le PCM data."""
-        if self.volume_control_mode != VOLUME_CONTROL_SOFTWARE:
+        # the AirPlay receivers take the player's volume themselves
+        if self.volume_control_mode != VOLUME_CONTROL_SOFTWARE or self._airplay:
             return pcm_data
         if self._attr_volume_muted:
             return b"\x00" * len(pcm_data)

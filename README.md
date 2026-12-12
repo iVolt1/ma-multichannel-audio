@@ -48,10 +48,15 @@ receivers must be AirPlay players in Music Assistant.
 
 - Each pair plays through Music Assistant's own AirPlay sender (cliairplay), and all of them start
   at one shared instant, so the receivers play in step.
-- A receiver plays AirPlay 2 with NTP timing, unless it only offers AirPlay 1 or its
-  **Streaming mode** setting in Music Assistant is AirPlay 1 (RAOP); a shairport-sync receiver on
-  this host plays the AirPlay 2 compatibility flow, as Music Assistant's own AirPlay does.
+- A receiver plays AirPlay 2 timed by the PTP clock of Music Assistant's AirPlay provider, as
+  that provider plays it itself. A receiver that turns this down gets AirPlay 2 with NTP timing,
+  then the AirPlay 2 compatibility flow, then AirPlay 1 (RAOP); the next playback starts from the
+  protocol that worked. A receiver that only offers AirPlay 1, or whose **Streaming mode** setting
+  in Music Assistant is AirPlay 1, gets AirPlay 1 only.
+- The start waits until every receiver's clock can be used, so none of them misses it.
 - The receivers get 44.1 kHz 16-bit, as from Music Assistant's own AirPlay.
+- The player's volume is the receivers' volume: every receiver plays at it, and the audio itself
+  is not scaled.
 - Receivers differ in how late they play: to line them up, use each receiver's own latency
   offset where it has one, such as `audio_backend_latency_offset_in_seconds` in shairport-sync.
 - While this player plays to a receiver, do not play to the same receiver from elsewhere: as with
