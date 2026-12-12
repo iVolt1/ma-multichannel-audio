@@ -299,7 +299,8 @@ class MultiChannelAudioProvider(PlayerProvider):
             return
         names = dict(airplay_player_options(self.mass))
         sample_rate, bit_depth = receiver_format(
-            [self.mass.players.get_protocol(protocol_id) for protocol_id in outputs.values()]
+            [self.mass.players.get_protocol(protocol_id) for protocol_id in outputs.values()],
+            self.logger,
         )
         self._player = MultiChannelPlayer(
             provider=self,
