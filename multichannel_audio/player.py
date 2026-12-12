@@ -859,6 +859,7 @@ class MultiChannelPlayer(PlayerProtocol):
                             sample_rate=self.sample_rate,
                             bit_depth=self.bit_depth,
                             volume=volume,
+                            debug=self.logger.isEnabledFor(logging.DEBUG),
                         ),
                     )
                     for protocol in protocols

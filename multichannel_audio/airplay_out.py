@@ -39,6 +39,8 @@ STREAMING_MODE_RAOP = "raop"
 STREAMING_MODE_AP2_COMPAT = "ap2_compat"
 # AirPlay 2 on the AirPlay provider's shared PTP clock: cliairplay --protocol airplay2 --ptp-shared
 AIRPLAY2_PTP = "airplay2-ptp"
+# arguments whose value stays out of the log
+_SECRET_ARGS = ("--auth", "--secret", "--password")
 # status lines worth a line in the log at info level; the rest go to debug
 _REPORTED_STATUS = (
     "route",
@@ -167,6 +169,7 @@ async def build_cli_args(  # noqa: PLR0913
     sample_rate: int,
     bit_depth: int,
     volume: int,
+    debug: bool = False,
 ) -> list[str]:
     """
     Return the cliairplay arguments that play stereo PCM on an AirPlay player.
@@ -179,6 +182,7 @@ async def build_cli_args(  # noqa: PLR0913
     :param sample_rate: Sample rate of the PCM written to stdin.
     :param bit_depth: Bit depth of the PCM written to stdin.
     :param volume: Volume (0-100) the receiver starts at.
+    :param debug: Whether the sender reports what it does in detail.
     """
     airplay_info = player.airplay_discovery_info
     raop_info = player.raop_discovery_info
@@ -221,6 +225,8 @@ async def build_cli_args(  # noqa: PLR0913
         if_arg := await get_source_ip(str(player.device_info.ip_address))
     ):
         args += ["--if", if_arg]
+    if debug:
+        args += ["--debug", "5"]
     args += timeline_args(mass)
     args.append(player.address)
     return args
@@ -319,7 +325,11 @@ class AirPlayOutput:
         self._clock_ready = threading.Event()
         self.clock_ready_at_ms = 0
         self._eof = threading.Event()
-        self._logger.debug("Starting AirPlay output %s: %s", name, " ".join(args))
+        shown = [
+            "<redacted>" if index and args[index - 1] in _SECRET_ARGS else arg
+            for index, arg in enumerate(args)
+        ]
+        self._logger.debug("Starting AirPlay output %s: %s", name, " ".join(shown))
         self._proc = subprocess.Popen(  # noqa: S603 - Music Assistant's own binary
             [*args[:-1], "--cmdpipe", self._cmd_path, args[-1]],
             stdin=subprocess.PIPE,
