@@ -156,6 +156,7 @@ async def test_plays_pairs_on_receivers(
     assert player.bit_depth == 16
     await _play_on_receivers(mass, player, surround_file, tmp_path)
     starts = set()
+    latest_ready_ms = 0
     for name, expected in RECEIVERS.items():
         pcm = _decode((tmp_path / f"{name}.pcm").read_bytes(), 16)
         assert abs(len(pcm) / 44100 - 2.0) < 0.05, (name, len(pcm) / 44100)
@@ -167,8 +168,12 @@ async def test_plays_pairs_on_receivers(
         assert commands[0] == commands[3] == "VOLUME=40", (name, commands)
         assert commands[2:3] + commands[4:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
         starts.add(commands[1])
+        latest_ready_ms = max(latest_ready_ms, int((tmp_path / f"{name}.ready").read_text()))
     assert len(starts) == 1
-    assert starts.pop().startswith("START_UNIX_MS=")
+    start = starts.pop()
+    assert start.startswith("START_UNIX_MS=")
+    # every receiver starts on one instant, after the latest one its clock was usable
+    assert int(start.split("=", 1)[1]) >= latest_ready_ms + 300
 
 
 @needs_ffmpeg

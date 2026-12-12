@@ -27,6 +27,7 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
+    AIRPLAY_READY_SLACK_MS,
     AIRPLAY_START_LEAD_MS,
     CACHE_CATEGORY_PREV_STATE,
     CHANNEL_MAP_CUSTOM,
@@ -831,6 +832,7 @@ class MultiChannelPlayer(PlayerProtocol):
             build_cli_args,
             candidate_protocols,
             connect_first,
+            timeline_now_ms,
         )
 
         shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
@@ -890,10 +892,23 @@ class MultiChannelPlayer(PlayerProtocol):
             self.mass.loop.call_later(
                 2, functools.partial(output.command, VOLUME=volumes[protocol_id])
             )
-        start_at_ms = int(time.time() * 1000) + AIRPLAY_START_LEAD_MS
+        # a receiver whose clock is not seated yet renders silence at the start instant,
+        # so the start waits for the latest instant any receiver's clock can be used
+        ready_at_ms = await asyncio.gather(
+            *(
+                self.mass.loop.run_in_executor(None, output.wait_clock_ready)
+                for output in outputs.values()
+            )
+        )
+        now_ms = timeline_now_ms(self.mass)
+        start_at_ms = max(now_ms + AIRPLAY_START_LEAD_MS, max(ready_at_ms) + AIRPLAY_READY_SLACK_MS)
         for output in outputs.values():
-            await self.mass.loop.run_in_executor(None, output.start, start_at_ms)
-        self.logger.debug("AirPlay outputs start together at %d", start_at_ms)
+            await self.mass.loop.run_in_executor(None, output.start, start_at_ms, now_ms)
+        self.logger.info(
+            "AirPlay outputs start together in %d ms (receiver clocks usable at %s)",
+            start_at_ms - now_ms,
+            ready_at_ms,
+        )
         return outputs
 
     def _airplay_player(self, protocol_id: str) -> Any:

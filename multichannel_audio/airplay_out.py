@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 # The binary's own playback lead when it reports none
 DEFAULT_LEAD_S = 2.0
 CONNECT_TIMEOUT_S = 15.0
+CLOCK_READY_TIMEOUT_S = 2.5
 
 # Values of Music Assistant's AirPlay provider (its constants module needs pyatv, which is
 # only there once that provider loaded, so they are repeated here)
@@ -39,7 +40,15 @@ STREAMING_MODE_AP2_COMPAT = "ap2_compat"
 # AirPlay 2 on the AirPlay provider's shared PTP clock: cliairplay --protocol airplay2 --ptp-shared
 AIRPLAY2_PTP = "airplay2-ptp"
 # status lines worth a line in the log at info level; the rest go to debug
-_REPORTED_STATUS = ("route", "started", "stopped", "receiver_closed", "replaced", "eof")
+_REPORTED_STATUS = (
+    "route",
+    "clock_ready",
+    "started",
+    "stopped",
+    "receiver_closed",
+    "replaced",
+    "eof",
+)
 CONF_ENCRYPTION = "encryption"
 CONF_AIRPLAY_CREDENTIALS = "airplay_credentials"
 CONF_RAOP_CREDENTIALS = "raop_credentials"
@@ -212,8 +221,39 @@ async def build_cli_args(  # noqa: PLR0913
         if_arg := await get_source_ip(str(player.device_info.ip_address))
     ):
         args += ["--if", if_arg]
+    args += timeline_args(mass)
     args.append(player.address)
     return args
+
+
+def timeline_args(mass: MusicAssistant) -> list[str]:
+    """
+    Return the arguments that put a sender on the server's audio timeline.
+
+    The AirPlay provider passes them to every sender it starts; the shared PTP clock and
+    every start instant are on that timeline. A server without it gets none.
+
+    :param mass: The Music Assistant server.
+    """
+    if (clock := getattr(mass, "timeline_clock", None)) is None:
+        return []
+    return [
+        "--clock-offset-ns",
+        str(clock.offset_ns + clock.unix_offset_ns),
+        "--clock-rate-ppb",
+        str(clock.rate_ppb),
+    ]
+
+
+def timeline_now_ms(mass: MusicAssistant) -> int:
+    """
+    Return now on the senders' timeline, in milliseconds since the epoch.
+
+    :param mass: The Music Assistant server.
+    """
+    if (clock := getattr(mass, "timeline_clock", None)) is None:
+        return int(time.time() * 1000)
+    return int(clock.now_ns() + clock.unix_offset_ns) // 1_000_000
 
 
 def _raop_args(raop_info: Any, protocol: str) -> list[str]:
@@ -276,6 +316,8 @@ class AirPlayOutput:
         self.start_at = 0.0
         self.error: str | None = None
         self._connected = threading.Event()
+        self._clock_ready = threading.Event()
+        self.clock_ready_at_ms = 0
         self._eof = threading.Event()
         self._logger.debug("Starting AirPlay output %s: %s", name, " ".join(args))
         self._proc = subprocess.Popen(  # noqa: S603 - Music Assistant's own binary
@@ -306,6 +348,16 @@ class AirPlayOutput:
                 time.sleep(0.05)
         os.set_blocking(self._cmd_fd, True)
 
+    def wait_clock_ready(self, timeout: float = CLOCK_READY_TIMEOUT_S) -> int:
+        """
+        Wait until the sender says when the receiver's clock can be used.
+
+        :param timeout: Seconds to wait.
+        :return: That instant on the senders' timeline in ms, or 0 when it is unknown.
+        """
+        self._clock_ready.wait(timeout)
+        return self.clock_ready_at_ms
+
     def command(self, **values: object) -> None:
         """
         Send key=value command lines, in the given order.
@@ -320,13 +372,14 @@ class AirPlayOutput:
         except OSError as err:
             self._logger.debug("AirPlay output %s took no command: %s", self.name, err)
 
-    def start(self, at_unix_ms: int) -> None:
+    def start(self, at_unix_ms: int, now_ms: int) -> None:
         """
-        Make the first sample audible at the given wall clock instant.
+        Make the first sample audible at the given instant on the senders' timeline.
 
         :param at_unix_ms: The instant, in milliseconds since the epoch.
+        :param now_ms: Now on the same timeline, in milliseconds since the epoch.
         """
-        self.start_at = at_unix_ms / 1000
+        self.start_at = time.time() + (at_unix_ms - now_ms) / 1000
         self.command(START_UNIX_MS=at_unix_ms, ACTION="START")
 
     def write(self, data: bytes) -> None:
@@ -375,6 +428,13 @@ class AirPlayOutput:
         for raw in self._proc.stdout:
             line = raw.decode(errors="replace").strip()
             if not line.startswith("[STATUS]"):
+                failed = "[ERROR]" in line or "failed" in line
+                self._logger.log(
+                    logging.WARNING if failed else logging.DEBUG,
+                    "AirPlay output %s: %s",
+                    self.name,
+                    line,
+                )
                 continue
             kind = line.removeprefix("[STATUS]").split(maxsplit=1)[:1]
             level = logging.INFO if kind and kind[0] in _REPORTED_STATUS else logging.DEBUG
@@ -383,6 +443,8 @@ class AirPlayOutput:
                 self._connected.set()
             elif line.startswith("[STATUS] latency lead_ms="):
                 self.lead = int(line.split("=", 1)[1].split()[0]) / 1000
+            elif line.startswith("[STATUS] clock_ready"):
+                self._parse_clock_ready(line)
             elif line.startswith("[STATUS] eof"):
                 self._eof.set()
             elif line.startswith("[STATUS] error"):
@@ -394,3 +456,23 @@ class AirPlayOutput:
             self._connected.set()
         self._logger.debug("AirPlay output %s: sender output ended", self.name)
         self._eof.set()
+
+    def _parse_clock_ready(self, line: str) -> None:
+        """
+        Take the instant the receiver's clock can be used from a clock_ready line.
+
+        :param line: Such as "[STATUS] clock_ready mode=ptp state=probing ready_at_unix_ms=…".
+        """
+        fields = dict(part.split("=", 1) for part in line.split() if "=" in part)
+        state = fields.get("state", "")
+        if state == "cold" and fields.get("mode") != "ntp":
+            return
+        if state == "stalled":
+            self._logger.warning(
+                "AirPlay output %s: the receiver does not answer the PTP clock, so it plays "
+                "no audio; check that UDP 319/320 reaches it from the server",
+                self.name,
+            )
+        with suppress(ValueError):
+            self.clock_ready_at_ms = int(fields.get("ready_at_unix_ms", 0))
+        self._clock_ready.set()

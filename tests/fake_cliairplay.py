@@ -47,6 +47,10 @@ def read_commands() -> None:
 
 status("connected")
 status("latency lead_ms=200 device_min_frames=0 device_max_frames=0")
+# a receiver whose clock is usable only after the default start lead
+ready_at_ms = int(time.time() * 1000) + 3000
+(out / f"{label}.ready").write_text(str(ready_at_ms))
+status(f"clock_ready mode=ptp state=probing streak_ms=0 exchanges=1 ready_at_unix_ms={ready_at_ms}")
 threading.Thread(target=read_commands, daemon=True).start()
 started.wait(10)
 with (out / f"{label}.pcm").open("wb") as pcm:

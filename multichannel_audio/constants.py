@@ -117,6 +117,8 @@ AIRPLAY_SAMPLE_RATE = 44100
 AIRPLAY_BIT_DEPTH = 16
 # How far ahead the shared start instant lies, so every receiver is connected and buffered
 AIRPLAY_START_LEAD_MS = 2500
+# start this long after the latest instant a receiver reports its clock usable
+AIRPLAY_READY_SLACK_MS = 300
 
 # Defaults
 DEFAULT_PLAYER_VOLUME = 25
