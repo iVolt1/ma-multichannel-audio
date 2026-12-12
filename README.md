@@ -1,23 +1,25 @@
 # Multichannel Audio Out for Music Assistant
 
 A [Music Assistant](https://music-assistant.io) community provider that plays discrete 5.1 and
-7.1 audio through a surround sound card or HDMI output, with every channel pair going to its own
-speakers.
+7.1 audio with every channel pair going to its own speakers: either through a surround sound
+card or HDMI output, or over AirPlay, with each pair on its own AirPlay receiver (a HomePod, an
+AirPlay speaker or a shairport-sync zone), all started together on one shared clock.
 
 Music Assistant mixes every source down to stereo before it reaches a player. For multichannel
 files from your local library, this provider reads the file itself and sends each channel pair
 (front, center/LFE, surround, side) to its own PulseAudio stereo sink, or to its own AirPlay
-receiver. Everything else (stereo
-files, radio, streaming services) plays through Music Assistant's normal stream on the front pair.
+receiver through Music Assistant's own AirPlay sender, preferring AirPlay 2. Everything else
+(stereo files, radio, streaming services) plays through Music Assistant's normal stream on the
+front pair.
 
 ## What you need
 
-- A Music Assistant server with access to PulseAudio, such as the Music Assistant app on Home
-  Assistant OS.
-- A multichannel output: a surround sound card (for example a Creative X-Fi) or HDMI to an AV
-  receiver, set to a 5.1 or 7.1 profile.
-- One PulseAudio remap sink per channel pair on that output, for example created by an app that
-  sets up stereo pairs, or by `module-remap-sink` lines in your PulseAudio configuration.
+- For PulseAudio sinks: a Music Assistant server with access to PulseAudio, such as the Music
+  Assistant app on Home Assistant OS; a multichannel output, a surround sound card (for example
+  a Creative X-Fi) or HDMI to an AV receiver, set to a 5.1 or 7.1 profile; and one PulseAudio
+  remap sink per channel pair on that output, for example created by an app that sets up stereo
+  pairs, or by `module-remap-sink` lines in your PulseAudio configuration.
+- For AirPlay: one AirPlay receiver per channel pair, each an AirPlay player in Music Assistant.
 - Multichannel music as local files (FLAC, WAV and similar) in a Music Assistant filesystem
   music source.
 
@@ -55,7 +57,12 @@ receivers must be AirPlay players in Music Assistant.
   in Music Assistant is AirPlay 1, gets AirPlay 1 only.
 - Each sender gets a second of audio before the start, and the start waits until every
   receiver's clock can be used, so none of them misses it.
-- The receivers get 44.1 kHz 16-bit, as from Music Assistant's own AirPlay.
+- The receivers get the format Music Assistant's own AirPlay would send them: 24-bit (48 kHz for
+  shairport-sync) when it sends every one of them the same 24-bit format, set by each receiver's
+  24-bit setting in Music Assistant, and 44.1 kHz 16-bit otherwise. 24-bit only plays over
+  AirPlay 2, so a 24-bit receiver does not fall back to the compatibility flow or AirPlay 1. The
+  format is chosen when the player is set up; after changing a receiver's 24-bit setting, reload
+  this provider.
 - The player's volume is the receivers' volume: every receiver plays at it, and the audio itself
   is not scaled.
 - Receivers differ in how late they play: to line them up, use each receiver's own latency

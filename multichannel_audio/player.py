@@ -882,7 +882,9 @@ class MultiChannelPlayer(PlayerProtocol):
             if left_idx >= source_channels or right_idx >= source_channels:
                 continue
             airplay_player = self._airplay_player(protocol_id)
-            protocols = candidate_protocols(airplay_player, shared_ptp=shared_ptp)
+            protocols = candidate_protocols(
+                airplay_player, shared_ptp=shared_ptp, hires=self.bit_depth == 24
+            )
             if (known := self._airplay_protocols.get(protocol_id)) in protocols:
                 protocols = protocols[protocols.index(known) :]
             volume = self._receiver_volume()
@@ -1059,13 +1061,15 @@ class MultiChannelPlayer(PlayerProtocol):
 
     def _to_sink_format(self, pair: np.ndarray) -> bytes:
         """
-        Convert an int32 stereo pair to the sample format of the PA sinks.
+        Convert an int32 stereo pair to the sample format of the outputs.
+
+        PA sinks take packed s24le for 24-bit; an AirPlay sender takes it as s32le.
 
         :param pair: Array of int32 samples, shaped (frames, 2).
         """
         if self.bit_depth == 16:
             return (pair >> 16).astype("<i2").tobytes()
-        if self.bit_depth == 24:
+        if self.bit_depth == 24 and not self._airplay:
             # packed s24le: the three high bytes of each little-endian int32 sample
             return pair.astype("<i4").view(np.uint8).reshape(-1, 4)[:, 1:].tobytes()
         return pair.astype("<i4").tobytes()
