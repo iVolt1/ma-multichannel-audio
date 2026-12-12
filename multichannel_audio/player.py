@@ -27,6 +27,8 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
+    AIRPLAY_READY_SLACK_MS,
+    AIRPLAY_START_LEAD_MS,
     CACHE_CATEGORY_PREV_STATE,
     CHANNEL_MAP_CUSTOM,
     CHANNEL_MAP_FLAC,
@@ -41,7 +43,6 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
-    from .pa_simple import PASimpleStream
     from .provider import MultiChannelAudioProvider
 
 
@@ -141,6 +142,8 @@ class MultiChannelPlayer(PlayerProtocol):
         custom_channel_map: str = "",
         pair_sink_names: dict[str, str] | None = None,
         model_name: str | None = None,
+        *,
+        airplay: bool = False,
     ) -> None:
         """
         Initialize the Multichannel Audio player.
@@ -159,6 +162,8 @@ class MultiChannelPlayer(PlayerProtocol):
             used instead of the '<card_name>_<pair>' remap sink names.
         :param model_name: What the player plays to, shown under its name; the display
             name when not given.
+        :param airplay: True when every pair plays on an AirPlay receiver, named by the
+            protocol id of its AirPlay player in pair_sink_names, instead of a PA sink.
         """
         super().__init__(provider, player_id)
         self._attr_type = PlayerType.PLAYER
@@ -198,6 +203,11 @@ class MultiChannelPlayer(PlayerProtocol):
 
         self._playback_task: asyncio.Task[None] | None = None
         self._paused = False
+        self._airplay = airplay
+        # the protocol each AirPlay receiver connected with, tried first the next time
+        self._airplay_protocols: dict[str, str] = {}
+        # the outputs of the playback that runs, so pause and resume can command them
+        self._outputs: dict[str, Any] = {}
         # the next queue item the queue handed over, and the pending switch to it
         self._next_media: PlayerMedia | None = None
         self._switch_handle: asyncio.TimerHandle | None = None
@@ -292,6 +302,7 @@ class MultiChannelPlayer(PlayerProtocol):
     async def pause(self) -> None:
         """Handle PAUSE command."""
         self._paused = True
+        await self._command_outputs(ACTION="PAUSE")
         if self._attr_elapsed_time is not None and self._attr_elapsed_time_last_updated:
             now = time.time()
             self._attr_elapsed_time += now - self._attr_elapsed_time_last_updated
@@ -301,6 +312,7 @@ class MultiChannelPlayer(PlayerProtocol):
 
     async def play(self) -> None:
         """Handle PLAY/resume command."""
+        await self._command_outputs(ACTION="PLAY")
         self._paused = False
         if self._attr_elapsed_time is not None:
             self._attr_elapsed_time_last_updated = time.time()
@@ -405,12 +417,17 @@ class MultiChannelPlayer(PlayerProtocol):
         )
         buffer_msec = 300
 
-        streams: dict[str, PASimpleStream] = {}
+        streams: dict[str, Any] = {}
         ffmpeg_proc: FFMpeg | None = None
         media = self._attr_current_media
         played_to_end = False
         try:
+            if self._airplay:
+                streams = await self._open_airplay_outputs(source_channels)
+                self._outputs = streams
             for sink_name, (left_idx, right_idx) in self._pair_sinks.items():
+                if self._airplay:
+                    break
                 if left_idx >= source_channels or right_idx >= source_channels:
                     continue
                 stream = await self.mass.loop.run_in_executor(
@@ -577,9 +594,12 @@ class MultiChannelPlayer(PlayerProtocol):
                 with suppress(Exception):
                     await ffmpeg_proc.close()
             for sink_name, stream in streams.items():
-                with suppress(Exception):
+                try:
                     await self.mass.loop.run_in_executor(None, stream.close)
+                except Exception as err:  # noqa: BLE001 - the other streams still need closing
+                    self.logger.debug("Could not close %s: %s", sink_name, err)
                 self.logger.debug("Closed PA stream for %s", sink_name)
+            self._outputs = {}
             if self._switch_handle is not None:
                 self._switch_handle.cancel()
                 self._switch_handle = None
@@ -738,7 +758,7 @@ class MultiChannelPlayer(PlayerProtocol):
     def _demux_and_write_all(  # noqa: C901
         self,
         pcm_data: bytes,
-        streams: dict[str, PASimpleStream],
+        streams: dict[str, Any],
         is_float: bool,  # noqa: FBT001
         source_channels: int,
     ) -> None:
@@ -796,6 +816,127 @@ class MultiChannelPlayer(PlayerProtocol):
                     )
                 streams[sink_name].write(self._to_sink_format(pair))
 
+    async def _open_airplay_outputs(self, source_channels: int) -> dict[str, Any]:
+        """
+        Start a sender for every pair on its AirPlay receiver, all at one start instant.
+
+        Each receiver tries its protocols best first, starting from the one that connected
+        last time.
+
+        :param source_channels: Channel count of the PCM the pairs are taken from.
+        :raises AirPlayOutputError: When a receiver is gone or does not connect; the
+            senders already started are closed.
+        """
+        from .airplay_out import (  # noqa: PLC0415
+            AirPlayOutput,
+            build_cli_args,
+            candidate_protocols,
+            connect_first,
+            timeline_now_ms,
+        )
+
+        shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
+        attempts: dict[str, tuple[str, list[tuple[str, list[str]]]]] = {}
+        volumes: dict[str, int] = {}
+        for protocol_id, (left_idx, right_idx) in self._pair_sinks.items():
+            if left_idx >= source_channels or right_idx >= source_channels:
+                continue
+            airplay_player = self._airplay_player(protocol_id)
+            protocols = candidate_protocols(airplay_player, shared_ptp=shared_ptp)
+            if (known := self._airplay_protocols.get(protocol_id)) in protocols:
+                protocols = protocols[protocols.index(known) :]
+            volume = int(getattr(airplay_player, "volume_level", None) or 50)
+            volumes[protocol_id] = volume
+            attempts[protocol_id] = (
+                airplay_player.display_name,
+                [
+                    (
+                        protocol,
+                        await build_cli_args(
+                            self.mass,
+                            airplay_player,
+                            protocol,
+                            sample_rate=self.sample_rate,
+                            bit_depth=self.bit_depth,
+                            volume=volume,
+                            debug=self.logger.isEnabledFor(logging.DEBUG),
+                        ),
+                    )
+                    for protocol in protocols
+                ],
+            )
+        results = await asyncio.gather(
+            *(
+                self.mass.loop.run_in_executor(
+                    None, connect_first, protocol_attempts, name, self.logger
+                )
+                for name, protocol_attempts in attempts.values()
+            ),
+            return_exceptions=True,
+        )
+        outputs: dict[str, AirPlayOutput] = {}
+        errors: list[BaseException] = []
+        for protocol_id, result in zip(attempts, results, strict=True):
+            if isinstance(result, BaseException):
+                errors.append(result)
+                continue
+            self._airplay_protocols[protocol_id], outputs[protocol_id] = result
+        if errors:
+            for output in outputs.values():
+                await self.mass.loop.run_in_executor(None, output.close)
+            raise errors[0]
+        # an AirPlay 2 receiver takes its level from a volume command, not from the
+        # connection, and some ignore the first one: send it before the start and again
+        # 2 seconds later, as the AirPlay provider does
+        for protocol_id, output in outputs.items():
+            output.command(VOLUME=volumes[protocol_id])
+            self.mass.loop.call_later(
+                2, functools.partial(output.command, VOLUME=volumes[protocol_id])
+            )
+        # a receiver whose clock is not seated yet renders silence at the start instant,
+        # so the start waits for the latest instant any receiver's clock can be used
+        ready_at_ms = await asyncio.gather(
+            *(
+                self.mass.loop.run_in_executor(None, output.wait_clock_ready)
+                for output in outputs.values()
+            )
+        )
+        now_ms = timeline_now_ms(self.mass)
+        start_at_ms = max(now_ms + AIRPLAY_START_LEAD_MS, max(ready_at_ms) + AIRPLAY_READY_SLACK_MS)
+        for output in outputs.values():
+            await self.mass.loop.run_in_executor(None, output.start, start_at_ms, now_ms)
+        self.logger.info(
+            "AirPlay outputs start together in %d ms (receiver clocks usable at %s)",
+            start_at_ms - now_ms,
+            ready_at_ms,
+        )
+        return outputs
+
+    def _airplay_player(self, protocol_id: str) -> Any:
+        """
+        Return the AirPlay player (protocol) with the given id.
+
+        :param protocol_id: Protocol id of the AirPlay player.
+        :raises AirPlayOutputError: When it is gone or not available.
+        """
+        from .airplay_out import AirPlayOutputError  # noqa: PLC0415
+
+        airplay_player = self.mass.players.get_protocol(protocol_id)
+        if airplay_player is None or not airplay_player.available:
+            raise AirPlayOutputError(f"AirPlay player {protocol_id} is not available")
+        return airplay_player
+
+    async def _command_outputs(self, **values: object) -> None:
+        """
+        Send a command to every AirPlay sender of the playback that runs.
+
+        :param values: The command lines, such as ACTION="PAUSE".
+        """
+        if not self._airplay:
+            return
+        for output in list(self._outputs.values()):
+            await self.mass.loop.run_in_executor(None, functools.partial(output.command, **values))
+
     async def _stop_playback(self) -> None:
         """Cancel and await the playback task if running."""
         if self._playback_task and not self._playback_task.done():
@@ -852,6 +993,10 @@ class MultiChannelPlayer(PlayerProtocol):
         """
         from .pa_simple import suspend_resume_sink  # noqa: PLC0415
 
+        if self._airplay:
+            # an AirPlay sender takes input as fast as it plays it, from its start instant on
+            await write
+            return
         for attempt in range(1, MAX_STALL_KICKS + 1):
             done, _ = await asyncio.wait({write}, timeout=WRITE_STALL_SECONDS)
             if done:

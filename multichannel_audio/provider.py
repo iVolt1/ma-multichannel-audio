@@ -11,14 +11,20 @@ from music_assistant_models.errors import SetupFailedError
 
 from music_assistant.models.player_provider import PlayerProvider
 
+from .airplay_out import airplay_player_options
 from .constants import (
+    AIRPLAY_BIT_DEPTH,
+    AIRPLAY_SAMPLE_RATE,
     CHANNEL_MAP_FLAC,
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
     CONF_MULTICHANNEL_LAYOUT,
+    CONF_OUTPUT_TYPE,
     CONF_PA_SINK_NAME,
     MULTICHANNEL_CHANNELS,
     MULTICHANNEL_LAYOUT_51,
+    OUTPUT_AIRPLAY,
+    PAIR_AIRPLAY_CONF_KEYS,
     PAIR_INDICES_BY_MAP,
     PAIR_SINK_CONF_KEYS,
 )
@@ -136,15 +142,21 @@ class MultiChannelAudioProvider(PlayerProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
+        self._player = None
+        # only a PulseAudio sink needs the PulseAudio client library: a new instance that
+        # has none yet can still be set to AirPlay receivers on a server without it
+        if self.config.get_value(CONF_OUTPUT_TYPE) == OUTPUT_AIRPLAY or not self.config.get_value(
+            CONF_PA_SINK_NAME
+        ):
+            return
         try:
             ctypes.CDLL("libpulse-simple.so.0")
         except OSError as err:
             msg = (
                 "PulseAudio client library (libpulse-simple.so.0) not found: "
-                "this provider needs a server with PulseAudio access"
+                "output to PulseAudio sinks needs a server with PulseAudio access"
             )
             raise SetupFailedError(msg) from err
-        self._player = None
 
     async def loaded_in_mass(self) -> None:
         """Handle provider fully loaded in Music Assistant."""
@@ -176,6 +188,9 @@ class MultiChannelAudioProvider(PlayerProvider):
 
     async def _register_player(self) -> None:
         """Register a single multichannel player from provider configuration."""
+        if self.config.get_value(CONF_OUTPUT_TYPE) == OUTPUT_AIRPLAY:
+            await self._register_airplay_player()
+            return
         sink_name = str(self.config.get_value(CONF_PA_SINK_NAME) or "")
         if not sink_name:
             self.logger.warning("No PA sink configured — skipping player registration")
@@ -257,6 +272,57 @@ class MultiChannelAudioProvider(PlayerProvider):
             sample_rate,
             bit_depth,
             list(self._player._pair_sinks.keys()),  # noqa: SLF001
+        )
+
+    async def _register_airplay_player(self) -> None:
+        """Register the player of an instance whose channel pairs play on AirPlay receivers."""
+        layout = str(self.config.get_value(CONF_MULTICHANNEL_LAYOUT) or MULTICHANNEL_LAYOUT_51)
+        needed_pairs = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][layout]
+        outputs = {
+            pair: str(self.config.get_value(PAIR_AIRPLAY_CONF_KEYS[pair]) or "")
+            for pair in needed_pairs
+        }
+        if missing := [pair for pair, protocol_id in outputs.items() if not protocol_id]:
+            self.logger.error(
+                "Set an AirPlay receiver for every channel pair of layout %s; not set: %s",
+                layout,
+                ", ".join(missing),
+            )
+            return
+        if len(set(outputs.values())) != len(outputs):
+            self.logger.error("Each channel pair needs its own AirPlay receiver")
+            return
+        player_id = get_player_uuid("|".join(["airplay", *outputs.values()]))
+        if self.mass.players.get_protocol(player_id):
+            self.logger.error(
+                "Another Multichannel Audio instance already has a player for these "
+                "AirPlay receivers — skipping player registration"
+            )
+            return
+        names = dict(airplay_player_options(self.mass))
+        self._player = MultiChannelPlayer(
+            provider=self,
+            player_id=player_id,
+            card_name="airplay",
+            display_name=self.config.name or f"{self.default_name} ({layout})",
+            model_name=f"{layout} on AirPlay: "
+            + ", ".join(names.get(protocol_id, protocol_id) for protocol_id in outputs.values()),
+            channels=MULTICHANNEL_CHANNELS[layout],
+            layout=layout,
+            sample_rate=AIRPLAY_SAMPLE_RATE,
+            bit_depth=AIRPLAY_BIT_DEPTH,
+            channel_map=str(self.config.get_value(CONF_CHANNEL_MAP) or "flac"),
+            custom_channel_map=str(self.config.get_value(CONF_CUSTOM_CHANNEL_MAP) or ""),
+            pair_sink_names=outputs,
+            airplay=True,
+        )
+        await self._player.restore_state()
+        await self._player.apply_restored_volume()
+        await self.mass.players.register(self._player)
+        self.logger.info(
+            "Registered multichannel player on AirPlay (%s): %s",
+            layout,
+            {pair: names.get(protocol_id, protocol_id) for pair, protocol_id in outputs.items()},
         )
 
 
