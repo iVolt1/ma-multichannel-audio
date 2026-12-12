@@ -123,7 +123,7 @@ def _txt_records(discovery_info: Any) -> str:
     )
 
 
-def receiver_format(players: list[Any]) -> tuple[int, int]:
+def receiver_format(players: list[Any], logger: logging.Logger = LOGGER) -> tuple[int, int]:
     """
     Return the sample rate and bit depth to send to a set of AirPlay receivers.
 
@@ -132,6 +132,7 @@ def receiver_format(players: list[Any]) -> tuple[int, int]:
     are decoded once for every receiver.
 
     :param players: The AirPlay players (protocols) of Music Assistant's AirPlay provider.
+    :param logger: Logger that says which receiver keeps the set at 16-bit.
     """
     base = (AIRPLAY_SAMPLE_RATE, AIRPLAY_BIT_DEPTH)
     session = AudioFormat(
@@ -139,15 +140,23 @@ def receiver_format(players: list[Any]) -> tuple[int, int]:
         sample_rate=AIRPLAY_HIRES_SAMPLE_RATE,
         bit_depth=AIRPLAY_HIRES_BIT_DEPTH,
     )
-    formats = set()
+    formats: dict[str, tuple[int, int]] = {}
     for player in players:
         # a server whose AirPlay has no 24-bit support sends every receiver the base
         if (stream_format := getattr(player, "get_stream_pcm_format", None)) is None:
             return base
         pcm_format = stream_format(session)
-        formats.add((pcm_format.sample_rate, pcm_format.bit_depth))
-    if len(formats) == 1 and (only := formats.pop())[1] == AIRPLAY_HIRES_BIT_DEPTH:
-        return only
+        formats[str(player.display_name)] = (pcm_format.sample_rate, pcm_format.bit_depth)
+    if len(set(formats.values())) == 1:
+        only = next(iter(formats.values()))
+        if only[1] == AIRPLAY_HIRES_BIT_DEPTH:
+            return only
+    if any(bit_depth == AIRPLAY_HIRES_BIT_DEPTH for _, bit_depth in formats.values()):
+        logger.info(
+            "AirPlay receivers get %d Hz %d-bit, as Music Assistant's AirPlay sends them %s",
+            *base,
+            ", ".join(f"{name}: {rate} Hz {depth}-bit" for name, (rate, depth) in formats.items()),
+        )
     return base
 
 
