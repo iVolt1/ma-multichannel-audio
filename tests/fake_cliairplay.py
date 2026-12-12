@@ -6,7 +6,7 @@ Stand-in for cliairplay: records its arguments, commands and audio, and reports 
 A label ending in "!fail" turns the connection down, as a receiver does a protocol it lacks.
 
 Audio is buffered from stdin from the start, as the binary does, and reported with
-"[STATUS] audio"; after ACTION=START it goes at the pace it would play (44.1 kHz 16-bit stereo)
+"[STATUS] audio"; from the START_UNIX_MS instant it goes at the pace it would play (44.1 kHz 16-bit stereo)
 into <label>.pcm, and a START before any audio is recorded in <label>.early. Commands go to
 <label>.cmds; ACTION=STOP ends the process.
 """
@@ -27,6 +27,7 @@ if label.endswith("!fail"):
 cmd_path = Path(sys.argv[sys.argv.index("--cmdpipe") + 1])
 (out / f"{label}.args").write_text("\n".join(sys.argv[3:]))
 started = threading.Event()
+start_at_ms = [0]
 
 
 def status(line: str) -> None:
@@ -41,6 +42,8 @@ def read_commands() -> None:
         for line in commands:
             with (out / f"{label}.cmds").open("a") as log:
                 log.write(line)
+            if line.startswith("START_UNIX_MS="):
+                start_at_ms[0] = int(line.strip().split("=", 1)[1])
             if line.strip() == "ACTION=START":
                 if not audio_seen.is_set():
                     (out / f"{label}.early").write_text("START before audio")
@@ -73,6 +76,8 @@ def buffer_stdin() -> None:
 
 threading.Thread(target=buffer_stdin, daemon=True).start()
 started.wait(10)
+# the first sample is heard at the start instant
+time.sleep(max(0.0, start_at_ms[0] / 1000 - time.time()))
 with (out / f"{label}.pcm").open("wb") as pcm:
     while (chunk := audio.get()) is not None:
         pcm.write(chunk)

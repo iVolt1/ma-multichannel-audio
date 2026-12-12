@@ -159,7 +159,14 @@ async def test_plays_pairs_on_receivers(
     assert player.sample_rate == 44100
     assert player.bit_depth == 16
     await player.volume_set(60)
-    await _play_on_receivers(mass, player, surround_file, tmp_path)
+    playing = asyncio.create_task(_play_on_receivers(mass, player, surround_file, tmp_path))
+    # the position waits at 0 for the start, 3.3 s out with the fake's receiver clock,
+    # then runs with the audio
+    await asyncio.sleep(2.0)
+    assert player.corrected_elapsed_time == 0
+    await asyncio.sleep(2.5)
+    assert 0 < player.corrected_elapsed_time < 1.5, player.corrected_elapsed_time
+    await playing
     starts = set()
     latest_ready_ms = 0
     for name, expected in RECEIVERS.items():

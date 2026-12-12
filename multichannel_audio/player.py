@@ -214,6 +214,7 @@ class MultiChannelPlayer(PlayerProtocol):
         # the next queue item the queue handed over, and the pending switch to it
         self._next_media: PlayerMedia | None = None
         self._switch_handle: asyncio.TimerHandle | None = None
+        self._audible_handle: asyncio.TimerHandle | None = None
 
     @property
     def needs_poll(self) -> bool:
@@ -551,16 +552,21 @@ class MultiChannelPlayer(PlayerProtocol):
                     if not clock_started and streams:
                         # elapsed is reported relative to the start of this stream (the queue
                         # adds the item's seek_position itself). The first write is only heard
-                        # once the PA buffer ahead of it has played out, so start the clock
-                        # that far behind; the reported position is clamped at 0 meanwhile.
+                        # once the buffer ahead of it has played out (seconds for AirPlay), so
+                        # the position stays at 0 until then and is anchored again at that
+                        # moment: the queue takes a clamped position as it is, and would run
+                        # ahead of the audio by the whole wait.
                         clock_started = True
                         latency = await self.mass.loop.run_in_executor(
                             None, next(iter(streams.values())).get_latency
                         )
-                        self.logger.debug("PA stream latency at start: %.3fs", latency)
-                        self._attr_elapsed_time = -latency
-                        self._attr_elapsed_time_last_updated = time.time()
+                        self.logger.debug("Stream latency at start: %.3fs", latency)
+                        self._attr_elapsed_time = 0
+                        self._attr_elapsed_time_last_updated = time.time() + latency
                         self.update_state()
+                        self._audible_handle = self.mass.loop.call_later(
+                            latency, self._report_audible
+                        )
                     if pending_media is not None and streams:
                         # the next item is heard once what the streams still hold of the one
                         # before has played out: switch the reported item at that moment
@@ -613,6 +619,9 @@ class MultiChannelPlayer(PlayerProtocol):
             if self._switch_handle is not None:
                 self._switch_handle.cancel()
                 self._switch_handle = None
+            if self._audible_handle is not None:
+                self._audible_handle.cancel()
+                self._audible_handle = None
             self._attr_playback_state = PlaybackState.IDLE
             self._attr_current_media = None
             self.update_state()
@@ -727,6 +736,15 @@ class MultiChannelPlayer(PlayerProtocol):
             return None
         self.logger.debug("Playing on into the next item without a gap: %s", expected.name)
         return next_media, url, seek_position
+
+    def _report_audible(self) -> None:
+        """Anchor the reported position at 0 now that the first audio is heard."""
+        self._audible_handle = None
+        if self._paused:
+            return
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
 
     def _switch_media(self, media: PlayerMedia) -> None:
         """
