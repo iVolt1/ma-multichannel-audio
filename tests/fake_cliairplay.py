@@ -5,11 +5,14 @@ Stand-in for cliairplay: records its arguments, commands and audio, and reports 
 
 A label ending in "!fail" turns the connection down, as a receiver does a protocol it lacks.
 
-Audio is read from stdin only after ACTION=START, at the pace it would play (44.1 kHz 16-bit
-stereo), into <label>.pcm; commands go to <label>.cmds. ACTION=STOP ends the process.
+Audio is buffered from stdin from the start, as the binary does, and reported with
+"[STATUS] audio"; after ACTION=START it goes at the pace it would play (44.1 kHz 16-bit stereo)
+into <label>.pcm, and a START before any audio is recorded in <label>.early. Commands go to
+<label>.cmds; ACTION=STOP ends the process.
 """
 
 import os
+import queue
 import sys
 import threading
 import time
@@ -39,6 +42,8 @@ def read_commands() -> None:
             with (out / f"{label}.cmds").open("a") as log:
                 log.write(line)
             if line.strip() == "ACTION=START":
+                if not audio_seen.is_set():
+                    (out / f"{label}.early").write_text("START before audio")
                 started.set()
                 status("started")
             elif line.strip() == "ACTION=STOP":
@@ -52,9 +57,24 @@ ready_at_ms = int(time.time() * 1000) + 3000
 (out / f"{label}.ready").write_text(str(ready_at_ms))
 status(f"clock_ready mode=ptp state=probing streak_ms=0 exchanges=1 ready_at_unix_ms={ready_at_ms}")
 threading.Thread(target=read_commands, daemon=True).start()
+audio: queue.Queue[bytes | None] = queue.Queue()
+audio_seen = threading.Event()
+
+
+def buffer_stdin() -> None:
+    """Take stdin in as it comes; the first chunk is reported, as the binary does."""
+    while chunk := os.read(sys.stdin.fileno(), 4096):
+        if not audio_seen.is_set():
+            audio_seen.set()
+            status("audio buffered_ms=10")
+        audio.put(chunk)
+    audio.put(None)
+
+
+threading.Thread(target=buffer_stdin, daemon=True).start()
 started.wait(10)
 with (out / f"{label}.pcm").open("wb") as pcm:
-    while chunk := sys.stdin.buffer.read(4096):
+    while (chunk := audio.get()) is not None:
         pcm.write(chunk)
         pcm.flush()
         time.sleep(len(chunk) / (44100 * 4))

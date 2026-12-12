@@ -27,6 +27,7 @@ from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
 from .constants import (
+    AIRPLAY_PREFILL_MS,
     AIRPLAY_READY_SLACK_MS,
     AIRPLAY_START_LEAD_MS,
     CACHE_CATEGORY_PREV_STATE,
@@ -206,6 +207,8 @@ class MultiChannelPlayer(PlayerProtocol):
         self._airplay = airplay
         # the protocol each AirPlay receiver connected with, tried first the next time
         self._airplay_protocols: dict[str, str] = {}
+        # frames handed to the AirPlay senders before their start; -1 once started
+        self._prefill_frames = -1
         # the outputs of the playback that runs, so pause and resume can command them
         self._outputs: dict[str, Any] = {}
         # the next queue item the queue handed over, and the pending switch to it
@@ -423,6 +426,8 @@ class MultiChannelPlayer(PlayerProtocol):
         ffmpeg_proc: FFMpeg | None = None
         media = self._attr_current_media
         played_to_end = False
+        # AirPlay senders start once they hold AIRPLAY_PREFILL_MS of audio; PA plays at once
+        self._prefill_frames = 0 if self._airplay else -1
         try:
             if self._airplay:
                 streams = await self._open_airplay_outputs(source_channels)
@@ -541,6 +546,8 @@ class MultiChannelPlayer(PlayerProtocol):
                         None, self._demux_and_write_all, pcm, streams, is_float, source_channels
                     )
                     await self._await_write(write)
+                    if not await self._prefilled(len(chunk) // (source_channels * 4), streams):
+                        continue
                     if not clock_started and streams:
                         # elapsed is reported relative to the start of this stream (the queue
                         # adds the item's seek_position itself). The first write is only heard
@@ -567,6 +574,7 @@ class MultiChannelPlayer(PlayerProtocol):
 
                 # play on into the open streams when the queue handed over its next item
                 await ffmpeg_proc.close()
+                await self._prefilled(0, streams, source_ended=True)
                 handover = await self._take_enqueued_item(media, source_channels)
                 if handover is None:
                     break
@@ -834,7 +842,6 @@ class MultiChannelPlayer(PlayerProtocol):
             build_cli_args,
             candidate_protocols,
             connect_first,
-            timeline_now_ms,
         )
 
         shared_ptp = bool(getattr(self.mass.get_provider("airplay"), "ptp_daemon_ready", False))
@@ -885,6 +892,44 @@ class MultiChannelPlayer(PlayerProtocol):
             for output in outputs.values():
                 await self.mass.loop.run_in_executor(None, output.close)
             raise errors[0]
+        return outputs
+
+    async def _prefilled(
+        self, frames: int, streams: dict[str, Any], *, source_ended: bool = False
+    ) -> bool:
+        """
+        Count audio handed to the AirPlay senders and start them once they hold enough.
+
+        :param frames: Frames just written.
+        :param streams: The senders.
+        :param source_ended: Whether no more audio of this item comes, so they start now.
+        :return: Whether the outputs have started (always True for PulseAudio).
+        """
+        if self._prefill_frames < 0:
+            return True
+        self._prefill_frames += frames
+        if not source_ended and self._prefill_frames * 1000 < AIRPLAY_PREFILL_MS * self.sample_rate:
+            return False
+        self._prefill_frames = -1
+        await self._start_airplay_outputs(streams)
+        return True
+
+    async def _start_airplay_outputs(self, outputs: dict[str, Any]) -> None:
+        """
+        Start every AirPlay sender at one instant, once each reports the audio it holds.
+
+        :param outputs: The senders (AirPlayOutput), by AirPlay player id.
+        """
+        from .airplay_out import timeline_now_ms  # noqa: PLC0415
+
+        # the senders buffer stdin from the start of the process; like the AirPlay
+        # provider, they are fed first and started once every one reports audio
+        await asyncio.gather(
+            *(
+                self.mass.loop.run_in_executor(None, output.wait_audio)
+                for output in outputs.values()
+            )
+        )
         # an AirPlay 2 receiver takes its level from a volume command, not from the
         # connection, and some ignore the first one: send it before the start and again
         # 2 seconds later, as the AirPlay provider does
@@ -908,7 +953,6 @@ class MultiChannelPlayer(PlayerProtocol):
             start_at_ms - now_ms,
             ready_at_ms,
         )
-        return outputs
 
     def _airplay_player(self, protocol_id: str) -> Any:
         """

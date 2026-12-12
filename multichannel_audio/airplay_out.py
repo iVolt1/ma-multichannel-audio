@@ -32,6 +32,7 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_LEAD_S = 2.0
 CONNECT_TIMEOUT_S = 15.0
 CLOCK_READY_TIMEOUT_S = 2.5
+AUDIO_TIMEOUT_S = 5.0
 
 # Values of Music Assistant's AirPlay provider (its constants module needs pyatv, which is
 # only there once that provider loaded, so they are repeated here)
@@ -46,6 +47,7 @@ _REPORTED_STATUS = (
     "route",
     "clock_ready",
     "started",
+    "paused",
     "stopped",
     "receiver_closed",
     "replaced",
@@ -323,6 +325,7 @@ class AirPlayOutput:
         self.error: str | None = None
         self._connected = threading.Event()
         self._clock_ready = threading.Event()
+        self._audio = threading.Event()
         self.clock_ready_at_ms = 0
         self._eof = threading.Event()
         shown = [
@@ -357,6 +360,15 @@ class AirPlayOutput:
                     raise AirPlayOutputError(f"{self.name}: command pipe not open") from err
                 time.sleep(0.05)
         os.set_blocking(self._cmd_fd, True)
+
+    def wait_audio(self, timeout: float = AUDIO_TIMEOUT_S) -> bool:
+        """
+        Wait until the sender reports the first audio on its stdin.
+
+        :param timeout: Seconds to wait.
+        :return: Whether it reported audio in time.
+        """
+        return self._audio.wait(timeout)
 
     def wait_clock_ready(self, timeout: float = CLOCK_READY_TIMEOUT_S) -> int:
         """
@@ -453,6 +465,8 @@ class AirPlayOutput:
                 self._connected.set()
             elif line.startswith("[STATUS] latency lead_ms="):
                 self.lead = int(line.split("=", 1)[1].split()[0]) / 1000
+            elif line.startswith("[STATUS] audio"):
+                self._audio.set()
             elif line.startswith("[STATUS] clock_ready"):
                 self._parse_clock_ready(line)
             elif line.startswith("[STATUS] eof"):

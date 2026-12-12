@@ -53,7 +53,8 @@ receivers must be AirPlay players in Music Assistant.
   then the AirPlay 2 compatibility flow, then AirPlay 1 (RAOP); the next playback starts from the
   protocol that worked. A receiver that only offers AirPlay 1, or whose **Streaming mode** setting
   in Music Assistant is AirPlay 1, gets AirPlay 1 only.
-- The start waits until every receiver's clock can be used, so none of them misses it.
+- Each sender gets a second of audio before the start, and the start waits until every
+  receiver's clock can be used, so none of them misses it.
 - The receivers get 44.1 kHz 16-bit, as from Music Assistant's own AirPlay.
 - The player's volume is the receivers' volume: every receiver plays at it, and the audio itself
   is not scaled.

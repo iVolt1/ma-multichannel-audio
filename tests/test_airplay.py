@@ -175,6 +175,8 @@ async def test_plays_pairs_on_receivers(
         assert commands[0] == commands[3] == "VOLUME=60", (name, commands)
         assert commands[2:3] + commands[4:] == ["ACTION=START", "ACTION=STOP"], (name, commands)
         starts.add(commands[1])
+        # the sender held audio before it was started
+        assert not (tmp_path / f"{name}.early").exists(), name
         latest_ready_ms = max(latest_ready_ms, int((tmp_path / f"{name}.ready").read_text()))
     assert len(starts) == 1
     start = starts.pop()
@@ -226,7 +228,11 @@ async def test_needs_a_receiver_for_every_pair(mass: MusicAssistant) -> None:
     instance_id = step.result["instance_id"]
     config: dict[str, Any] = {**AIRPLAY_CONFIG, "airplay_rear_stereo": ""}
     await mass.config.save_provider_config("multichannel_audio", config, instance_id=instance_id)
-    await asyncio.sleep(1)
-    provider: Any = mass.get_provider(instance_id)
+    provider: Any = None
+    # the reload can wait on the community requirements first
+    for _ in range(300):
+        await asyncio.sleep(0.1)
+        if (provider := mass.get_provider(instance_id)) is not None:
+            break
     assert provider is not None
     assert provider._player is None
