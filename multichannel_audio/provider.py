@@ -11,10 +11,8 @@ from music_assistant_models.errors import SetupFailedError
 
 from music_assistant.models.player_provider import PlayerProvider
 
-from .airplay_out import airplay_player_options
+from .airplay_out import airplay_player_options, receiver_format
 from .constants import (
-    AIRPLAY_BIT_DEPTH,
-    AIRPLAY_SAMPLE_RATE,
     CHANNEL_MAP_FLAC,
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
@@ -300,6 +298,9 @@ class MultiChannelAudioProvider(PlayerProvider):
             )
             return
         names = dict(airplay_player_options(self.mass))
+        sample_rate, bit_depth = receiver_format(
+            [self.mass.players.get_protocol(protocol_id) for protocol_id in outputs.values()]
+        )
         self._player = MultiChannelPlayer(
             provider=self,
             player_id=player_id,
@@ -309,8 +310,8 @@ class MultiChannelAudioProvider(PlayerProvider):
             + ", ".join(names.get(protocol_id, protocol_id) for protocol_id in outputs.values()),
             channels=MULTICHANNEL_CHANNELS[layout],
             layout=layout,
-            sample_rate=AIRPLAY_SAMPLE_RATE,
-            bit_depth=AIRPLAY_BIT_DEPTH,
+            sample_rate=sample_rate,
+            bit_depth=bit_depth,
             channel_map=str(self.config.get_value(CONF_CHANNEL_MAP) or "flac"),
             custom_channel_map=str(self.config.get_value(CONF_CUSTOM_CHANNEL_MAP) or ""),
             pair_sink_names=outputs,
@@ -320,8 +321,10 @@ class MultiChannelAudioProvider(PlayerProvider):
         await self._player.apply_restored_volume()
         await self.mass.players.register(self._player)
         self.logger.info(
-            "Registered multichannel player on AirPlay (%s): %s",
+            "Registered multichannel player on AirPlay (%s, %d Hz %d-bit): %s",
             layout,
+            sample_rate,
+            bit_depth,
             {pair: names.get(protocol_id, protocol_id) for pair, protocol_id in outputs.items()},
         )
 

@@ -23,6 +23,16 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
+
+from .constants import (
+    AIRPLAY_BIT_DEPTH,
+    AIRPLAY_HIRES_BIT_DEPTH,
+    AIRPLAY_HIRES_SAMPLE_RATE,
+    AIRPLAY_SAMPLE_RATE,
+)
+
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
@@ -113,7 +123,35 @@ def _txt_records(discovery_info: Any) -> str:
     )
 
 
-def candidate_protocols(player: Any, *, shared_ptp: bool = False) -> list[str]:
+def receiver_format(players: list[Any]) -> tuple[int, int]:
+    """
+    Return the sample rate and bit depth to send to a set of AirPlay receivers.
+
+    Every receiver gets the 24-bit format Music Assistant's AirPlay would send it when
+    that is the same for all of them; otherwise all get 44.1 kHz 16-bit, as the channels
+    are decoded once for every receiver.
+
+    :param players: The AirPlay players (protocols) of Music Assistant's AirPlay provider.
+    """
+    base = (AIRPLAY_SAMPLE_RATE, AIRPLAY_BIT_DEPTH)
+    session = AudioFormat(
+        content_type=ContentType.PCM_S32LE,
+        sample_rate=AIRPLAY_HIRES_SAMPLE_RATE,
+        bit_depth=AIRPLAY_HIRES_BIT_DEPTH,
+    )
+    formats = set()
+    for player in players:
+        # a server whose AirPlay has no 24-bit support sends every receiver the base
+        if (stream_format := getattr(player, "get_stream_pcm_format", None)) is None:
+            return base
+        pcm_format = stream_format(session)
+        formats.add((pcm_format.sample_rate, pcm_format.bit_depth))
+    if len(formats) == 1 and (only := formats.pop())[1] == AIRPLAY_HIRES_BIT_DEPTH:
+        return only
+    return base
+
+
+def candidate_protocols(player: Any, *, shared_ptp: bool = False, hires: bool = False) -> list[str]:
     """
     Return the protocols to try for an AirPlay player, best first.
 
@@ -125,6 +163,7 @@ def candidate_protocols(player: Any, *, shared_ptp: bool = False) -> list[str]:
 
     :param player: The AirPlay player (protocol) of Music Assistant's AirPlay provider.
     :param shared_ptp: Whether the AirPlay provider's shared PTP clock serves now.
+    :param hires: Whether the audio is 24-bit, which only the native AirPlay 2 flow carries.
     """
     mode = str(getattr(player, "streaming_mode", "") or "")
     raop = ["raop"] if player.raop_discovery_info is not None else []
@@ -134,6 +173,8 @@ def candidate_protocols(player: Any, *, shared_ptp: bool = False) -> list[str]:
     if mode == STREAMING_MODE_AP2_COMPAT:
         return ["airplay2-compat", *raop]
     ptp = [AIRPLAY2_PTP] if shared_ptp else []
+    if hires:
+        return [*ptp, "airplay2"]
     return [*ptp, "airplay2", "airplay2-compat", *raop]
 
 

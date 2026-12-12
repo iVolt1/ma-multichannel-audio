@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 from music_assistant_models.enums import StreamType
 
@@ -57,6 +58,61 @@ def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
     player.settings.get_value.return_value = True
     player.device_info.ip_address = "192.168.1.60"
     return player
+
+
+def _format(sample_rate: int, bit_depth: int) -> Any:
+    """Return a stand-in for the PCM format Music Assistant's AirPlay would send."""
+    return MagicMock(sample_rate=sample_rate, bit_depth=bit_depth)
+
+
+@pytest.mark.usefixtures("mass")
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([(48000, 24), (48000, 24), (48000, 24)], (48000, 24)),
+        ([(48000, 24), (44100, 16), (48000, 24)], (44100, 16)),
+        ([(48000, 24), (44100, 24)], (44100, 16)),
+        ([(44100, 16), (44100, 16)], (44100, 16)),
+        ([(48000, 24), None], (44100, 16)),
+    ],
+)
+def test_receiver_format(formats: list[tuple[int, int] | None], expected: tuple[int, int]) -> None:
+    """24-bit only when Music Assistant's AirPlay sends every receiver the same 24-bit format."""
+    from music_assistant.providers.multichannel_audio.airplay_out import (  # noqa: PLC0415
+        receiver_format,
+    )
+
+    players: list[Any] = []
+    for pcm_format in formats:
+        if pcm_format is None:
+            # a server whose AirPlay has no 24-bit support
+            players.append(MagicMock(spec=["name"]))
+        else:
+            players.append(MagicMock(get_stream_pcm_format=lambda _s, f=pcm_format: _format(*f)))
+    assert receiver_format(players) == expected
+
+
+@pytest.mark.usefixtures("mass")
+def test_24_bit_goes_to_airplay_as_s32le() -> None:
+    """24-bit audio stays in 32-bit samples for a sender and is packed only for PA sinks."""
+    from music_assistant.providers.multichannel_audio.player import (  # noqa: PLC0415
+        MultiChannelPlayer,
+    )
+
+    pair = np.array([[0x11223344, -0x11223344]], dtype=np.int32)
+    to_format = MultiChannelPlayer._to_sink_format
+    assert to_format(MagicMock(bit_depth=24, _airplay=True), pair) == pair.astype("<i4").tobytes()
+    assert len(to_format(MagicMock(bit_depth=24, _airplay=False), pair)) == 6
+    # 24-bit only plays over the native AirPlay 2 flow
+    from music_assistant.providers.multichannel_audio.airplay_out import (  # noqa: PLC0415
+        candidate_protocols,
+    )
+
+    receiver = _receiver("Front")
+    assert candidate_protocols(receiver, shared_ptp=True, hires=True) == [
+        "airplay2-ptp",
+        "airplay2",
+    ]
 
 
 @pytest.mark.parametrize(

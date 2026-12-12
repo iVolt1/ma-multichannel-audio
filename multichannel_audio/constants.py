@@ -112,9 +112,12 @@ PAIR_AIRPLAY_CONF_KEYS: dict[str, str] = {
     "side_stereo": CONF_AIRPLAY_SIDE,
 }
 
-# AirPlay receivers take 44.1 kHz 16-bit, the format Music Assistant's own AirPlay sends
+# AirPlay receivers take 44.1 kHz 16-bit, the base format of Music Assistant's own AirPlay;
+# receivers its AirPlay sends 24-bit to get that (48 kHz for shairport-sync) instead
 AIRPLAY_SAMPLE_RATE = 44100
 AIRPLAY_BIT_DEPTH = 16
+AIRPLAY_HIRES_SAMPLE_RATE = 48000
+AIRPLAY_HIRES_BIT_DEPTH = 24
 # How far ahead the shared start instant lies, so every receiver is connected and buffered
 AIRPLAY_START_LEAD_MS = 2500
 # audio each AirPlay sender holds before the start: it pre-fills the receiver from it
