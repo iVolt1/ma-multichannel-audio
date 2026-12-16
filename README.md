@@ -86,6 +86,10 @@ pair sinks differ.
   methods (the 2.11 nightlies on); an older server plays track by track.
 - The player does not join sync groups with other players.
 - Audio is resampled to the rate of the output sink.
+- A multichannel file is read from disk, not through Music Assistant's stream, so Music
+  Assistant's volume normalization and DSP settings do not apply to it. The audio details of
+  the player say so: the file's format, its decoding to the player's layout, no normalization,
+  no DSP, and the format played (on a server that shows these details).
 
 ## Support
 

@@ -42,6 +42,7 @@ from .constants import (
     VOLUME_CONTROL_SOFTWARE,
     WRITE_STALL_SECONDS,
 )
+from .processing import publish_file_processing
 
 if TYPE_CHECKING:
     from .provider import MultiChannelAudioProvider
@@ -638,6 +639,7 @@ class MultiChannelPlayer(PlayerProtocol):
         """
         source_channels = 2
         file_path: str | None = None
+        file_format: AudioFormat | None = None
         seek_position = 0.0
         queue = None
         try:
@@ -672,6 +674,7 @@ class MultiChannelPlayer(PlayerProtocol):
                     and sd.audio_format.channels > 2
                 ):
                     file_path = sd.path
+                    file_format = sd.audio_format
                     source_channels = sd.audio_format.channels
                     seek_position = float(sd.seek_position or 0)
                     if sd.duration and seek_position >= sd.duration:
@@ -699,6 +702,17 @@ class MultiChannelPlayer(PlayerProtocol):
             # MA's stream reports the items it serves; a file read from disk is reported
             # here, so the queue loads the details of the item after it in time
             self.mass.player_queues.track_loaded_in_buffer(queue.queue_id, media.queue_item_id)
+        if queue and file_format is not None:
+            publish_file_processing(
+                self.mass,
+                player_id=self.player.player_id if self.player else self.protocol_id,
+                queue_id=queue.queue_id,
+                media=media,
+                input_format=file_format,
+                channels=self.channels,
+                sample_rate=self.sample_rate,
+                bit_depth=self.bit_depth,
+            )
         # ffmpeg reads a local file itself; have it lay the file out on the player's own layout
         # This way, 4.0, 5.0, 5.1 and 7.1 sources all land on the right pairs with one map
         return file_path, self.channels, seek_position
