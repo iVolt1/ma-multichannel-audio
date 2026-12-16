@@ -94,6 +94,37 @@ PAIR_SINK_CONF_KEYS: dict[str, str] = {
     "side_stereo": CONF_SINK_SIDE,
 }
 
+# Output type: PulseAudio sinks on this host, or AirPlay receivers (one per stereo pair)
+CONF_OUTPUT_TYPE = "output_type"
+OUTPUT_PULSEAUDIO = "pulseaudio"
+OUTPUT_AIRPLAY = "airplay"
+
+CONF_AIRPLAY_FRONT = "airplay_front_stereo"
+CONF_AIRPLAY_CENTER = "airplay_center_sub"
+CONF_AIRPLAY_REAR = "airplay_rear_stereo"
+CONF_AIRPLAY_SIDE = "airplay_side_stereo"
+
+# Pair name -> config key holding the AirPlay player (protocol id) that plays it
+PAIR_AIRPLAY_CONF_KEYS: dict[str, str] = {
+    "front_stereo": CONF_AIRPLAY_FRONT,
+    "center_sub": CONF_AIRPLAY_CENTER,
+    "rear_stereo": CONF_AIRPLAY_REAR,
+    "side_stereo": CONF_AIRPLAY_SIDE,
+}
+
+# AirPlay receivers take 44.1 kHz 16-bit, the base format of Music Assistant's own AirPlay;
+# receivers its AirPlay sends 24-bit to get that (48 kHz for shairport-sync) instead
+AIRPLAY_SAMPLE_RATE = 44100
+AIRPLAY_BIT_DEPTH = 16
+AIRPLAY_HIRES_SAMPLE_RATE = 48000
+AIRPLAY_HIRES_BIT_DEPTH = 24
+# How far ahead the shared start instant lies, so every receiver is connected and buffered
+AIRPLAY_START_LEAD_MS = 2500
+# audio each AirPlay sender holds before the start: it pre-fills the receiver from it
+AIRPLAY_PREFILL_MS = 1000
+# start this long after the latest instant a receiver reports its clock usable
+AIRPLAY_READY_SLACK_MS = 300
+
 # Defaults
 DEFAULT_PLAYER_VOLUME = 25
 DEFAULT_SAMPLE_RATE = 48000

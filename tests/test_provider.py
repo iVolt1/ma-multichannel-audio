@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 from music_assistant_models.config_entries import ConfigValueOption
 from music_assistant_models.enums import ProviderTier, StreamType
-from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.mass import MusicAssistant
@@ -281,9 +280,26 @@ async def test_settings_texts(mass: MusicAssistant) -> None:
 
 
 async def test_without_pulseaudio(mass: MusicAssistant) -> None:
-    """Without libpulse the provider reports a handled setup error."""
-    with _system(pulse=False), pytest.raises(MusicAssistantError, match="PulseAudio"):
-        await mass.config.setup_provider(DOMAIN)
+    """
+    Without libpulse a PulseAudio sink reports a handled setup error.
+
+    A new instance still sets up, so it can be set to AirPlay receivers instead.
+    """
+    with _system(pulse=False):
+        step = await mass.config.setup_provider(DOMAIN)
+        assert step.result is not None
+        instance_id = step.result["instance_id"]
+        assert mass.get_provider(instance_id) is not None
+        await mass.config.save_provider_config(
+            DOMAIN, {"pa_sink_name": HDMI}, instance_id=instance_id
+        )
+        for _ in range(100):
+            if mass.get_provider(instance_id) is None:
+                break
+            await asyncio.sleep(0.05)
+    assert mass.get_provider(instance_id) is None
+    config = await mass.config.get_provider_config(instance_id)
+    assert "PulseAudio" in str(config.last_error)
 
 
 async def test_routing(mass: MusicAssistant) -> None:
@@ -325,6 +341,36 @@ async def test_plays_each_pair(
     # drained before closing, so the end of the file is heard
     for sink in TONES:
         assert FakeSink.events.index((sink, "drain")) < FakeSink.events.index((sink, "close"))
+
+
+@needs_ffmpeg
+async def test_reports_file_processing(mass: MusicAssistant, surround_file: Path) -> None:
+    """A file read from disk is reported as decoded to the layout, unnormalized, without DSP."""
+    with _system(bit_depth=24):
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    item = _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6)
+    manager = MagicMock()
+    with (
+        patch.object(mass.streams, "audio_processing", manager, create=True),
+        patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
+        patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
+        patch.object(mass.player_queues, "get_item", return_value=item),
+    ):
+        await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", queue_session_id="s"))
+        await player.stop()
+    runtime = manager.update_item_runtime.call_args
+    assert runtime.args == ("q", "s", "qi")
+    assert runtime.kwargs["input_format"] is item.streamdetails.audio_format
+    assert runtime.kwargs["pcm_format"].bit_depth == 32
+    assert runtime.kwargs["pcm_format"].channels == 6
+    assert runtime.kwargs["normalization"].mode == "disabled"
+    output = manager.update_output.call_args
+    assert output.kwargs == {"queue_id": "q", "session_id": "s", "queue_item_id": "qi"}
+    details = output.args[1].output_details
+    assert details.dsp.state == "disabled"
+    assert details.output_format.bit_depth == 24
+    assert details.output_format.sample_rate == player.sample_rate
+    assert details.output_format.channels == 6
 
 
 @needs_ffmpeg

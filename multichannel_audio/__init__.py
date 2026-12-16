@@ -12,13 +12,19 @@ from music_assistant_models.enums import ConfigEntryType, ProviderFeature
 
 from music_assistant.mass import MusicAssistant
 
+from .airplay_out import airplay_player_options
 from .constants import (
     CHANNEL_MAP_CUSTOM,
     CHANNEL_MAP_DVD,
     CHANNEL_MAP_FLAC,
+    CONF_AIRPLAY_CENTER,
+    CONF_AIRPLAY_FRONT,
+    CONF_AIRPLAY_REAR,
+    CONF_AIRPLAY_SIDE,
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
     CONF_MULTICHANNEL_LAYOUT,
+    CONF_OUTPUT_TYPE,
     CONF_PA_SINK_NAME,
     CONF_SINK_CENTER,
     CONF_SINK_FRONT,
@@ -26,6 +32,8 @@ from .constants import (
     CONF_SINK_SIDE,
     MULTICHANNEL_LAYOUT_51,
     MULTICHANNEL_LAYOUT_71,
+    OUTPUT_AIRPLAY,
+    OUTPUT_PULSEAUDIO,
 )
 from .provider import MultiChannelAudioProvider
 
@@ -79,13 +87,28 @@ async def get_config_entries(
     pair_options = [ConfigValueOption("", translation_key="auto")] + [
         o for o in sink_options if o.value
     ]
+    airplay_options = [ConfigValueOption("", translation_key="none")] + [
+        ConfigValueOption(title=name, value=protocol_id)
+        for protocol_id, name in airplay_player_options(mass)
+    ]
     return (
+        ConfigEntry(
+            key=CONF_OUTPUT_TYPE,
+            type=ConfigEntryType.STRING,
+            options=[
+                ConfigValueOption(OUTPUT_PULSEAUDIO, translation_key=OUTPUT_PULSEAUDIO),
+                ConfigValueOption(OUTPUT_AIRPLAY, translation_key=OUTPUT_AIRPLAY),
+            ],
+            default_value=OUTPUT_PULSEAUDIO,
+        ),
         ConfigEntry(
             key=CONF_PA_SINK_NAME,
             type=ConfigEntryType.STRING,
             options=sink_options,
             default_value="",
-            required=True,
+            required=False,
+            depends_on=CONF_OUTPUT_TYPE,
+            depends_on_value=OUTPUT_PULSEAUDIO,
         ),
         ConfigEntry(
             key=CONF_MULTICHANNEL_LAYOUT,
@@ -119,8 +142,27 @@ async def get_config_entries(
                 options=pair_options,
                 default_value="",
                 required=False,
+                depends_on=CONF_OUTPUT_TYPE,
+                depends_on_value=OUTPUT_PULSEAUDIO,
             )
             for key in (CONF_SINK_FRONT, CONF_SINK_CENTER, CONF_SINK_REAR, CONF_SINK_SIDE)
+        ),
+        *(
+            ConfigEntry(
+                key=key,
+                type=ConfigEntryType.STRING,
+                options=airplay_options,
+                default_value="",
+                required=False,
+                depends_on=CONF_OUTPUT_TYPE,
+                depends_on_value=OUTPUT_AIRPLAY,
+            )
+            for key in (
+                CONF_AIRPLAY_FRONT,
+                CONF_AIRPLAY_CENTER,
+                CONF_AIRPLAY_REAR,
+                CONF_AIRPLAY_SIDE,
+            )
         ),
     )
 
