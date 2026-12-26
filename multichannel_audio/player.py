@@ -17,14 +17,13 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerFeature,
     PlayerType,
-    StreamType,
 )
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import DeviceInfo
 
 from music_assistant import constants as ma_constants
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 
 from .constants import (
     AIRPLAY_PREFILL_MS,
@@ -42,7 +41,6 @@ from .constants import (
     VOLUME_CONTROL_SOFTWARE,
     WRITE_STALL_SECONDS,
 )
-from .processing import publish_file_processing
 
 if TYPE_CHECKING:
     from .provider import MultiChannelAudioProvider
@@ -228,25 +226,38 @@ class MultiChannelPlayer(PlayerProtocol):
         return VOLUME_CONTROL_SOFTWARE
 
     @property
-    def supported_sample_rates(self) -> list[tuple[int, int]]:
+    def playable_formats(self) -> list[PlayableFormat]:
         """
-        Declare the only sample rate this player actually supports.
+        Return the lossless codecs the player plays, at the one rate its sinks run at.
 
-        The PA remap sinks are fixed at self.sample_rate/self.bit_depth — they
-        do not resample. Declaring this (rather than falling back to the
-        generic CONF_SAMPLE_RATES list, which usually includes 44100/48000)
-        forces select_flow_pcm_format's 'smart'/'bit_perfect' anchoring to
-        always snap up to self.sample_rate instead of passing a lower source
-        rate straight through, which previously caused sped-up ("chipmunk")
-        playback for 48kHz sources.
+        The PA remap sinks are fixed at self.sample_rate/self.bit_depth and do not resample, so
+        a lower source rate must be snapped up to it instead of being passed straight through,
+        which made 48 kHz sources play sped up. The channels are stereo and the layout of this
+        player: the output channels setting then offers that layout next to stereo.
         """
-        return [(self.sample_rate, self.bit_depth)]
+        channels = (2, self.channels)
+        return [
+            PlayableFormat(
+                ContentType.FLAC,
+                (self.sample_rate,),
+                (min(self.bit_depth, 24),),
+                channels=channels,
+            ),
+            PlayableFormat(
+                ContentType.WAV, (self.sample_rate,), (self.bit_depth,), channels=channels
+            ),
+        ]
+
+    @property
+    def declares_supported_sample_rates(self) -> bool:
+        """Return True: the playable formats hold the one sample rate the sinks play."""
+        return True
 
     if _PLAYBACK_METHOD is None:
 
         @property
         def requires_flow_mode(self) -> bool:
-            """Return False: play_media must see each queue item to open its source file."""
+            """Return False: play_media sees each queue item, so the player queue can play on."""
             return False
 
     else:
@@ -256,7 +267,8 @@ class MultiChannelPlayer(PlayerProtocol):
             """
             Return track by track and the player queue, which plays an album without gaps.
 
-            The continuous stream is left out: play_media must see each item to open its file.
+            The continuous stream is left out: the player plays on from one item into the next
+            itself, and keeps the layout of each item.
             """
             return {_PLAYBACK_METHOD.TRACK_BY_TRACK, _PLAYBACK_METHOD.PLAYER_QUEUE}
 
@@ -270,8 +282,8 @@ class MultiChannelPlayer(PlayerProtocol):
             """
             Return True: the player starts the next item itself when one ended.
 
-            The queue only moves on by itself after an item that went out through its own
-            stream, and a multichannel file is read straight from disk instead.
+            It plays on into the open streams when the queue handed over the next item, and
+            starts that item itself otherwise.
             """
             return True
 
@@ -383,10 +395,10 @@ class MultiChannelPlayer(PlayerProtocol):
         self, url: str, source_channels: int = 0, seek_position: float = 0.0
     ) -> None:
         """
-        Fetch the MA PCM stream and demux it to stereo PA sink pairs.
+        Fetch the MA stream and demux it to stereo PA sink pairs.
 
-        MA delivers s32le PCM at self.sample_rate with source_channels channels
-        via the patched select_flow_pcm_format. Sequential demux writes to all
+        ffmpeg turns it into s32le PCM at self.sample_rate with source_channels channels,
+        which is the layout the server streams (see _resolve_source). Sequential demux writes to all
         PA remap sinks in a single executor thread keeping them frame-aligned.
         PA buffers are sized to absorb full ffmpeg burst chunks without blocking.
         """
@@ -633,15 +645,14 @@ class MultiChannelPlayer(PlayerProtocol):
 
     async def _resolve_source(self, media: PlayerMedia) -> tuple[str, int, float]:
         """
-        Return what ffmpeg reads for a queue item, the channel count it delivers and the seek.
+        Return the stream URL for a queue item, the channel count it delivers and the seek.
+
+        The server delivers stereo, or this player's 5.1 or 7.1 layout once the user picked it
+        in the output channels setting, for every source.
 
         :param media: The queue item to play.
         """
         source_channels = 2
-        file_path: str | None = None
-        file_format: AudioFormat | None = None
-        seek_position = 0.0
-        queue = None
         try:
             queue = (
                 self.mass.player_queues.get_active_queue(self.player.player_id)
@@ -651,71 +662,17 @@ class MultiChannelPlayer(PlayerProtocol):
             item = None
             if queue and media.queue_item_id:
                 item = self.mass.player_queues.get_item(queue.queue_id, media.queue_item_id)
-            sd = item.streamdetails if item else None
-            self.logger.debug(
-                "play_media: queue_item_id=%s item_found=%s sd_present=%s",
-                media.queue_item_id,
-                item is not None,
-                sd is not None,
+            audio = self.mass.streams.audio
+            source_channels = (
+                audio.queue_item_channel_count(item)
+                if item
+                else audio.stream_channel_count(self, self.output_codec)
             )
-            if sd:
-                self.logger.debug(
-                    "streamdetails: stream_type=%s path=%s channels=%d sample_rate=%d",
-                    sd.stream_type,
-                    sd.path,
-                    sd.audio_format.channels,
-                    sd.audio_format.sample_rate,
-                )
-                # MA folds anything wider than stereo down to 2 channels before it reaches
-                # a player, so a multichannel local file is read straight from disk instead
-                if (
-                    sd.stream_type == StreamType.LOCAL_FILE
-                    and isinstance(sd.path, str)
-                    and sd.audio_format.channels > 2
-                ):
-                    file_path = sd.path
-                    file_format = sd.audio_format
-                    source_channels = sd.audio_format.channels
-                    seek_position = float(sd.seek_position or 0)
-                    if sd.duration and seek_position >= sd.duration:
-                        # a resume at or past the end (the track already played out)
-                        # would play nothing: start the file from the beginning
-                        self.logger.debug(
-                            "Seek %.1fs is at or past the end (%ss); starting from 0",
-                            seek_position,
-                            sd.duration,
-                        )
-                        seek_position = 0.0
-        except Exception as err:  # noqa: BLE001 - fall back to MA's stream URL
-            self.logger.debug("Could not read streamdetails: %s", err)
-        if not file_path:
-            url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
-            self.logger.info("Starting multichannel playback from %s", url)
-            return url, source_channels, seek_position
-        self.logger.info(
-            "Starting multichannel playback from file %s (%dch, seek %.1fs)",
-            file_path,
-            source_channels,
-            seek_position,
-        )
-        if queue and media.queue_item_id and _PLAYBACK_METHOD is not None:
-            # MA's stream reports the items it serves; a file read from disk is reported
-            # here, so the queue loads the details of the item after it in time
-            self.mass.player_queues.track_loaded_in_buffer(queue.queue_id, media.queue_item_id)
-        if queue and file_format is not None:
-            publish_file_processing(
-                self.mass,
-                player_id=self.player.player_id if self.player else self.protocol_id,
-                queue_id=queue.queue_id,
-                media=media,
-                input_format=file_format,
-                channels=self.channels,
-                sample_rate=self.sample_rate,
-                bit_depth=self.bit_depth,
-            )
-        # ffmpeg reads a local file itself; have it lay the file out on the player's own layout
-        # This way, 4.0, 5.0, 5.1 and 7.1 sources all land on the right pairs with one map
-        return file_path, self.channels, seek_position
+        except Exception as err:  # noqa: BLE001 - fall back to stereo
+            self.logger.debug("Could not read the channel count of the stream: %s", err)
+        url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self.logger.info("Starting multichannel playback from %s (%dch)", url, source_channels)
+        return url, source_channels, 0.0
 
     async def _take_enqueued_item(
         self, media: PlayerMedia | None, channels: int
