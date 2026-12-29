@@ -33,11 +33,13 @@ from .constants import (
     CACHE_CATEGORY_PREV_STATE,
     CHANNEL_MAP_CUSTOM,
     CHANNEL_MAP_FLAC,
+    CONF_PA_BUFFER_MS,
     CONF_PA_SINK_NAME,
     DEFAULT_HARDWARE_VOLUME_CEILING,
     DEFAULT_PLAYER_VOLUME,
     DEVICE_UUID_NAMESPACE,
     MAX_STALL_KICKS,
+    PA_BUFFER_MS_DEFAULT,
     PAIR_INDICES_BY_MAP,
     VOLUME_CONTROL_SOFTWARE,
     WRITE_STALL_SECONDS,
@@ -208,8 +210,12 @@ class MultiChannelPlayer(PlayerProtocol):
         self._airplay = airplay
         # the protocol each AirPlay receiver connected with, tried first the next time
         self._airplay_protocols: dict[str, str] = {}
-        # frames handed to the AirPlay senders before their start; -1 once started
+        # frames handed to the outputs before they play (the AirPlay senders' start, the
+        # PulseAudio streams' full buffer); -1 once they play
         self._prefill_frames = -1
+        self._prefill_target_ms = AIRPLAY_PREFILL_MS
+        # seconds of audio the outputs held when they started playing
+        self._prefilled_seconds = 0.0
         # the outputs of the playback that runs, so pause and resume can command them
         self._outputs: dict[str, Any] = {}
         # the next queue item the queue handed over, and the pending switch to it
@@ -311,6 +317,8 @@ class MultiChannelPlayer(PlayerProtocol):
         if self._attr_elapsed_time is not None and self._attr_elapsed_time_last_updated:
             now = time.time()
             self._attr_elapsed_time += now - self._attr_elapsed_time_last_updated
+            # PulseAudio still plays what its streams hold, so the audio stops there
+            self._attr_elapsed_time += await self._pa_buffered_seconds()
             self._attr_elapsed_time_last_updated = now
         self._attr_playback_state = PlaybackState.PAUSED
         self.update_state()
@@ -415,21 +423,25 @@ class MultiChannelPlayer(PlayerProtocol):
             self.channels,
         )
 
-        # Small chunks (10ms) with moderate PA buffer (300ms).
-        # Large chunks cause pa_simple_write to block on the first sink
-        # while the buffer fills, starving subsequent sinks of data.
-        chunk_size = int(self.sample_rate * 0.010) * source_channels * 4
+        buffer_msec = self._pa_buffer_ms()
+        # Small chunks (10ms) for the default PA buffer (300ms): large chunks make
+        # pa_simple_write block on the first sink while the buffer fills, starving the
+        # sinks after it. A larger buffer takes larger chunks (up to 50ms), so a busy
+        # host hands fewer of them through the executor.
+        chunk_ms = min(50, max(10, buffer_msec // 30))
+        chunk_size = int(self.sample_rate * chunk_ms / 1000) * source_channels * 4
         chunk_size = max(
             (chunk_size // (source_channels * 4)) * (source_channels * 4), source_channels * 4
         )
-        buffer_msec = 300
 
         streams: dict[str, Any] = {}
         ffmpeg_proc: FFMpeg | None = None
         media = self._attr_current_media
         played_to_end = False
-        # AirPlay senders start once they hold AIRPLAY_PREFILL_MS of audio; PA plays at once
-        self._prefill_frames = 0 if self._airplay else -1
+        # AirPlay senders start once they hold AIRPLAY_PREFILL_MS of audio; a PA stream
+        # starts playing once its buffer is full
+        self._prefill_frames = 0
+        self._prefill_target_ms = AIRPLAY_PREFILL_MS if self._airplay else buffer_msec
         try:
             if self._airplay:
                 streams = await self._open_airplay_outputs(source_channels)
@@ -453,6 +465,7 @@ class MultiChannelPlayer(PlayerProtocol):
                 )
                 streams[sink_name] = stream
                 self.logger.debug("Opened PA stream for %s", sink_name)
+            self._outputs = streams
 
             self.logger.info(
                 "Multichannel playback started: %d active pairs, %dch source, %dHz, %dbit",
@@ -561,6 +574,10 @@ class MultiChannelPlayer(PlayerProtocol):
                         latency = await self.mass.loop.run_in_executor(
                             None, next(iter(streams.values())).get_latency
                         )
+                        if not self._airplay:
+                            # a PA stream's latency runs to the last frame written; its
+                            # first frame plays as the full buffer starts
+                            latency = max(0.0, latency - self._prefilled_seconds)
                         self.logger.debug("Stream latency at start: %.3fs", latency)
                         self._attr_elapsed_time = 0
                         self._attr_elapsed_time_last_updated = time.time() + latency
@@ -590,9 +607,7 @@ class MultiChannelPlayer(PlayerProtocol):
 
             # the source has ended: let every pair play out what PA still buffers before
             # the streams are freed (freeing discards it) and IDLE moves the queue on
-            await asyncio.gather(
-                *(self.mass.loop.run_in_executor(None, s.drain) for s in streams.values())
-            )
+            await self._play_out(streams, source_channels)
             played_to_end = True
 
         except asyncio.CancelledError:
@@ -932,21 +947,85 @@ class MultiChannelPlayer(PlayerProtocol):
         self, frames: int, streams: dict[str, Any], *, source_ended: bool = False
     ) -> bool:
         """
-        Count audio handed to the AirPlay senders and start them once they hold enough.
+        Count audio handed to the outputs, and start the AirPlay senders once they hold enough.
+
+        A PulseAudio stream starts by itself once its buffer is full.
 
         :param frames: Frames just written.
-        :param streams: The senders.
-        :param source_ended: Whether no more audio of this item comes, so they start now.
-        :return: Whether the outputs have started (always True for PulseAudio).
+        :param streams: The outputs.
+        :param source_ended: Whether no more audio of this item comes, so the AirPlay senders
+            start now.
+        :return: Whether the outputs play.
         """
         if self._prefill_frames < 0:
             return True
         self._prefill_frames += frames
-        if not source_ended and self._prefill_frames * 1000 < AIRPLAY_PREFILL_MS * self.sample_rate:
+        # a PA stream only plays once full, so a short item counts on into the next one,
+        # and the last one is topped up with silence (_play_out)
+        if (
+            not (source_ended and self._airplay)
+            and self._prefill_frames * 1000 < self._prefill_target_ms * self.sample_rate
+        ):
             return False
+        self._prefilled_seconds = self._prefill_frames / self.sample_rate
         self._prefill_frames = -1
-        await self._start_airplay_outputs(streams)
+        if self._airplay:
+            await self._start_airplay_outputs(streams)
         return True
+
+    def _pa_buffer_ms(self) -> int:
+        """Return the configured PulseAudio buffer in milliseconds."""
+        try:
+            value = int(str(self.provider.config.get_value(CONF_PA_BUFFER_MS)))
+        except TypeError, ValueError:
+            return PA_BUFFER_MS_DEFAULT
+        return value if value > 0 else PA_BUFFER_MS_DEFAULT
+
+    async def _pa_buffered_seconds(self) -> float:
+        """Return how long the PulseAudio streams still play what they hold (0 for AirPlay)."""
+        if self._airplay or not self._outputs or self._prefill_frames >= 0:
+            return 0.0
+        stream = next(iter(self._outputs.values()))
+        return float(await self.mass.loop.run_in_executor(None, stream.get_latency))
+
+    async def _play_out(self, streams: dict[str, Any], source_channels: int) -> None:
+        """
+        Wait until the outputs have played what they hold, without blocking a stop.
+
+        :param streams: The outputs.
+        :param source_channels: Channel count of the PCM the streams are fed.
+        """
+        if self._airplay:
+            await asyncio.gather(
+                *(self.mass.loop.run_in_executor(None, s.drain) for s in streams.values())
+            )
+            return
+        if not streams:
+            return
+        if self._prefill_frames >= 0:
+            # a PA stream plays once its buffer is full: top up an item shorter than
+            # the buffer with silence so it starts
+            missing = self._prefill_target_ms * self.sample_rate // 1000 - self._prefill_frames
+            if missing > 0:
+                silence = bytes(missing * source_channels * 4)
+                await self.mass.loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        self._demux_and_write_all,
+                        silence,
+                        streams,
+                        is_float=False,
+                        source_channels=source_channels,
+                    ),
+                )
+            self._prefill_frames = -1
+        # sleep, rather than drain in a thread, so a stop or skip ends the wait at once
+        latency = max(
+            await asyncio.gather(
+                *(self.mass.loop.run_in_executor(None, s.get_latency) for s in streams.values())
+            )
+        )
+        await asyncio.sleep(latency)
 
     async def _start_airplay_outputs(self, outputs: dict[str, Any]) -> None:
         """
