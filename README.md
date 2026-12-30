@@ -33,6 +33,7 @@ Add **Multichannel Audio Out** in Music Assistant under Settings > Players, then
 | Channel layout | 5.1 or 7.1, matching the profile of that output. |
 | Channel map | FLAC / PCM standard for almost all files; DVD / AC3 if center and LFE come out swapped. |
 | Front, Center / LFE, Rear, Side sinks | The remap sink that plays each channel pair. Leave them all on Auto-detect if your remap sinks are named `<prefix>_front_stereo`, `<prefix>_center_sub`, `<prefix>_rear_stereo` and `<prefix>_side_stereo`. |
+| PulseAudio buffer (advanced) | 300 ms by default. Raise it, up to 5000 ms, if playback drops out while the host is busy or over a network sink such as a PulseAudio tunnel. |
 
 The provider adds one player, named after the provider instance if you gave it a name.
 Otherwise it takes the instance's default name and the layout, such as
@@ -85,6 +86,10 @@ pair sinks differ.
   track after a 5.1 file, always starts after a short gap. This needs a server with playback
   methods (the 2.11 nightlies on); an older server plays track by track.
 - The player does not join sync groups with other players.
+- A larger PulseAudio buffer takes that much longer to start, since PulseAudio plays once the
+  buffer is full; the progress bar starts at that moment. A pause or a volume change is heard
+  that much later too, as PulseAudio still plays what it holds, and a resume refills the buffer
+  first. A stop or skip ends the playback at once.
 - Audio is resampled to the rate of the output sink.
 - A multichannel file is read from disk, not through Music Assistant's stream, so Music
   Assistant's volume normalization and DSP settings do not apply to it. The audio details of
