@@ -16,11 +16,11 @@ from .constants import (
     CHANNEL_MAP_FLAC,
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
-    CONF_MULTICHANNEL_LAYOUT,
     CONF_OUTPUT_TYPE,
     CONF_PA_SINK_NAME,
     MULTICHANNEL_CHANNELS,
     MULTICHANNEL_LAYOUT_51,
+    MULTICHANNEL_LAYOUT_71,
     OUTPUT_AIRPLAY,
     PAIR_AIRPLAY_CONF_KEYS,
     PAIR_INDICES_BY_MAP,
@@ -30,6 +30,8 @@ from .pa_simple import enumerate_pa_sinks
 from .player import MultiChannelPlayer, get_player_uuid
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from music_assistant_models.config_entries import ConfigEntry
 
 
@@ -39,9 +41,24 @@ _PAIR_SUFFIXES_51 = {"_front_stereo", "_center_sub", "_rear_stereo"}
 _PAIR_SUFFIXES_71 = _PAIR_SUFFIXES_51 | {"_side_stereo"}
 
 
-def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
+def _layout_of(pairs: Mapping[str, str]) -> str | None:
     """
-    Auto-detect the stereo pair sink prefix by scanning PulseAudio remap sinks.
+    Tell the layout that the pairs set play.
+
+    The front, center / LFE and rear pairs make 5.1, and a side pair next to them makes 7.1.
+
+    :param pairs: What is set for each pair name, empty when the pair is not set.
+    :returns: '5.1' or '7.1', or None while a pair that 5.1 needs is not set.
+    """
+    base = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][MULTICHANNEL_LAYOUT_51]
+    if not all(pairs.get(pair) for pair in base):
+        return None
+    return MULTICHANNEL_LAYOUT_71 if pairs.get("side_stereo") else MULTICHANNEL_LAYOUT_51
+
+
+def _derive_card(sink_name: str) -> tuple[str, str] | None:  # noqa: C901
+    """
+    Auto-detect the stereo pair sink prefix and the layout by scanning PulseAudio remap sinks.
 
     For each candidate prefix, checks whether the remap sinks' master sink
     matches the configured surround sink name — giving an exact match rather
@@ -52,14 +69,15 @@ def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
     ``node.group.startswith("remap-sink-")`` as an additional condition to
     correctly identify remap sinks on PipeWire-backed systems.
 
+    A prefix with a side pair next to the three of 5.1 is 7.1.
+
     :param sink_name: The configured surround sink name.
-    :param layout: Layout string '5.1' or '7.1'.
-    :returns: The detected prefix string, or None if no match found.
+    :returns: The detected prefix and its layout, or None if no match found.
     """
     import json  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
 
-    required = _PAIR_SUFFIXES_71 if layout == "7.1" else _PAIR_SUFFIXES_51
+    required = _PAIR_SUFFIXES_51
     try:
         sinks = enumerate_pa_sinks()
     except Exception as err:  # noqa: BLE001 - auto-detection is best effort
@@ -71,7 +89,7 @@ def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
     # Build candidate prefixes from remap sink names.
     candidates: dict[str, set[str]] = {}
     for name in remap_names:
-        for suffix in required:
+        for suffix in _PAIR_SUFFIXES_71:
             if name.endswith(suffix):
                 prefix = name[: -len(suffix)]
                 candidates.setdefault(prefix, set()).add(suffix)
@@ -79,8 +97,13 @@ def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
     matches = [p for p, found in candidates.items() if required.issubset(found)]
     if not matches:
         return None
+
+    def _with_layout(prefix: str) -> tuple[str, str]:
+        has_side = "_side_stereo" in candidates[prefix]
+        return prefix, MULTICHANNEL_LAYOUT_71 if has_side else MULTICHANNEL_LAYOUT_51
+
     if len(matches) == 1:
-        return matches[0]
+        return _with_layout(matches[0])
 
     # Multiple candidates — look up master sink for each via pactl to find
     # the one whose remap sinks point at our configured surround sink.
@@ -102,12 +125,12 @@ def _derive_card_name(sink_name: str, layout: str) -> str | None:  # noqa: C901
                             or f"sink_name={prefix}{suffix}" in arg
                             for suffix in required
                         ):
-                            return prefix
+                            return _with_layout(prefix)
     except Exception as err:  # noqa: BLE001 - auto-detection is best effort
         LOGGER.debug("Could not list PulseAudio modules: %s", err)
 
     # Fallback: prefer shorter prefix (less likely to be a generic name).
-    return min(matches, key=len)
+    return _with_layout(min(matches, key=len))
 
 
 def _sink_description(sink_name: str) -> str:
@@ -194,8 +217,6 @@ class MultiChannelAudioProvider(PlayerProvider):
             self.logger.warning("No PA sink configured — skipping player registration")
             return
 
-        layout = str(self.config.get_value(CONF_MULTICHANNEL_LAYOUT) or MULTICHANNEL_LAYOUT_51)
-        channels = MULTICHANNEL_CHANNELS[layout]
         channel_map = str(self.config.get_value(CONF_CHANNEL_MAP) or "flac")
         custom_map = str(self.config.get_value(CONF_CUSTOM_CHANNEL_MAP) or "")
 
@@ -204,36 +225,42 @@ class MultiChannelAudioProvider(PlayerProvider):
             None, _query_sink_format, sink_name
         )
 
-        # Explicitly configured pair sinks win; only when every pair the layout needs is
-        # set do we skip auto-detection, so a half-filled form keeps the old behaviour.
-        needed_pairs = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][layout]
-        pair_sink_names = {
-            pair: str(self.config.get_value(PAIR_SINK_CONF_KEYS[pair]) or "")
-            for pair in needed_pairs
+        # Explicitly configured pair sinks win; only when every pair 5.1 needs is set do
+        # we skip auto-detection, so a half-filled form keeps the old behaviour. A side
+        # pair next to them makes the player 7.1.
+        all_pairs = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][MULTICHANNEL_LAYOUT_71]
+        set_sinks = {
+            pair: str(self.config.get_value(PAIR_SINK_CONF_KEYS[pair]) or "") for pair in all_pairs
         }
-        card_name: str | None
-        if all(pair_sink_names.values()):
+        layout = _layout_of(set_sinks)
+        card_name: str | None = None
+        pair_sink_names: dict[str, str] = {}
+        if layout:
             card_name = "configured"
+            pair_sink_names = {
+                pair: set_sinks[pair] for pair in PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][layout]
+            }
             self.logger.info("Using configured pair sinks: %s", pair_sink_names)
             # Instances can share a surround sink with other pair sinks, so the ID
             # includes them; with auto-detected pairs it stays the one from the sink.
             player_id = get_player_uuid("|".join([sink_name, *pair_sink_names.values()]))
         else:
             player_id = get_player_uuid(sink_name)
-            pair_sink_names = {}
             # Auto-detect the stereo pair sink prefix from PA remap sinks.
-            card_name = await self.mass.loop.run_in_executor(
-                None, _derive_card_name, sink_name, layout
-            )
-        if not card_name:
+            detected = await self.mass.loop.run_in_executor(None, _derive_card, sink_name)
+            if detected:
+                card_name, layout = detected
+                self.logger.info(
+                    "Auto-detected stereo pair sink prefix: %s (%s)", card_name, layout
+                )
+        if not card_name or not layout:
             self.logger.error(
-                "Could not auto-detect stereo pair sink prefix for layout %s — "
+                "Could not auto-detect stereo pair sinks — "
                 "no matching remap sinks found via pactl. "
-                "Ensure the Stereo Pairs addon is running and has created remap sinks.",
-                layout,
+                "Ensure the Stereo Pairs addon is running and has created remap sinks."
             )
             return
-        self.logger.info("Auto-detected stereo pair sink prefix: %s", card_name)
+        channels = MULTICHANNEL_CHANNELS[layout]
         sink_description = await self.mass.loop.run_in_executor(None, _sink_description, sink_name)
 
         if self.mass.players.get_protocol(player_id):
@@ -274,19 +301,22 @@ class MultiChannelAudioProvider(PlayerProvider):
 
     async def _register_airplay_player(self) -> None:
         """Register the player of an instance whose channel pairs play on AirPlay receivers."""
-        layout = str(self.config.get_value(CONF_MULTICHANNEL_LAYOUT) or MULTICHANNEL_LAYOUT_51)
-        needed_pairs = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][layout]
-        outputs = {
+        all_pairs = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][MULTICHANNEL_LAYOUT_71]
+        set_receivers = {
             pair: str(self.config.get_value(PAIR_AIRPLAY_CONF_KEYS[pair]) or "")
-            for pair in needed_pairs
+            for pair in all_pairs
         }
-        if missing := [pair for pair, protocol_id in outputs.items() if not protocol_id]:
+        layout = _layout_of(set_receivers)
+        if not layout:
+            base = PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][MULTICHANNEL_LAYOUT_51]
             self.logger.error(
-                "Set an AirPlay receiver for every channel pair of layout %s; not set: %s",
-                layout,
-                ", ".join(missing),
+                "Set an AirPlay receiver for the front, center / LFE and rear pairs; not set: %s",
+                ", ".join(pair for pair in base if not set_receivers[pair]),
             )
             return
+        outputs = {
+            pair: set_receivers[pair] for pair in PAIR_INDICES_BY_MAP[CHANNEL_MAP_FLAC][layout]
+        }
         if len(set(outputs.values())) != len(outputs):
             self.logger.error("Each channel pair needs its own AirPlay receiver")
             return

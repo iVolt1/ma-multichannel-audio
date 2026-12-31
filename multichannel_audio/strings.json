@@ -14,17 +14,9 @@
     },
     "pa_sink_name": {
       "label": "PulseAudio sink",
-      "description": "Select the PulseAudio surround sink to use for multichannel output. This should be a 5.1 or 7.1 profile sink on your sound card.",
+      "description": "Select the PulseAudio surround sink to use for multichannel output. This should be a 5.1 or 7.1 profile sink on your sound card. The player plays 7.1 when a side pair is set or found, and 5.1 otherwise.",
       "options": {
         "manual": "(enter sink name manually)"
-      }
-    },
-    "multichannel_layout": {
-      "label": "Channel layout",
-      "description": "Select the surround layout matching the active profile on your sound card. Must match the PulseAudio sink configuration.",
-      "options": {
-        "surround_51": "5.1 Surround (6 channels)",
-        "surround_71": "7.1 Surround (8 channels)"
       }
     },
     "channel_map": {
@@ -63,35 +55,35 @@
     },
     "sink_side_stereo": {
       "label": "Side L/R sink (7.1 only)",
-      "description": "PulseAudio stereo sink that plays this channel pair. Leave every pair on Auto-detect to find <prefix>_front_stereo style remap sinks automatically.",
+      "description": "PulseAudio stereo sink that plays this channel pair. Leave every pair on Auto-detect to find <prefix>_front_stereo style remap sinks automatically. Set it, with the other three pairs, to play 7.1; without it the player plays 5.1.",
       "options": {
         "auto": "Auto-detect"
       }
     },
     "airplay_front_stereo": {
       "label": "Front L/R AirPlay receiver",
-      "description": "AirPlay player that plays this channel pair. Every pair the channel layout uses needs one; each receiver plays one pair, so pick a different receiver for each pair.",
+      "description": "AirPlay player that plays this channel pair. Front, Center / LFE and Rear need one each; each receiver plays one pair, so pick a different receiver for each pair.",
       "options": {
         "none": "(none)"
       }
     },
     "airplay_center_sub": {
       "label": "Center / LFE AirPlay receiver",
-      "description": "AirPlay player that plays this channel pair. Every pair the channel layout uses needs one; each receiver plays one pair, so pick a different receiver for each pair.",
+      "description": "AirPlay player that plays this channel pair. Front, Center / LFE and Rear need one each; each receiver plays one pair, so pick a different receiver for each pair.",
       "options": {
         "none": "(none)"
       }
     },
     "airplay_rear_stereo": {
       "label": "Rear (5.1 surround) L/R AirPlay receiver",
-      "description": "AirPlay player that plays this channel pair. Every pair the channel layout uses needs one; each receiver plays one pair, so pick a different receiver for each pair.",
+      "description": "AirPlay player that plays this channel pair. Front, Center / LFE and Rear need one each; each receiver plays one pair, so pick a different receiver for each pair.",
       "options": {
         "none": "(none)"
       }
     },
     "airplay_side_stereo": {
       "label": "Side L/R AirPlay receiver (7.1 only)",
-      "description": "AirPlay player that plays this channel pair. Every pair the channel layout uses needs one; each receiver plays one pair, so pick a different receiver for each pair.",
+      "description": "AirPlay player that plays the side pair. Set it, with the other three pairs, to play 7.1; without it the player plays 5.1. Each receiver plays one pair, so pick a different receiver for each pair.",
       "options": {
         "none": "(none)"
       }

@@ -25,7 +25,7 @@ from tests import DOMAIN
 # the server imports a community provider under its own providers package
 MODULE = f"music_assistant.providers.{DOMAIN}"
 HDMI = "alsa_output.pci-0000_08_00.1.hdmi-surround71-extra1"
-SINKS = [HDMI, "Front", "Center", "Surround"]
+SINKS = [HDMI, "Front", "Center", "Surround", "Side"]
 PAIRS = {
     "sink_front_stereo": "Front",
     "sink_center_sub": "Center",
@@ -122,7 +122,7 @@ def _system(*, pulse: bool = True, bit_depth: int = 32) -> Iterator[None]:
         patch.object(init_mod, "_get_pa_sink_options", return_value=options),
         patch.object(prov_mod.ctypes, "CDLL", cdll),
         patch.object(prov_mod, "_query_sink_format", return_value=(192000, bit_depth, 8)),
-        patch.object(prov_mod, "_derive_card_name", return_value=None),
+        patch.object(prov_mod, "_derive_card", return_value=None),
         patch.object(
             prov_mod,
             "enumerate_pa_sinks",
@@ -288,10 +288,7 @@ async def test_settings_texts(mass: MusicAssistant) -> None:
         "Auto-detect",
         *SINKS,
     ]
-    assert [o["title"] for o in serialized["multichannel_layout"]["options"]] == [
-        "5.1 Surround (6 channels)",
-        "7.1 Surround (8 channels)",
-    ]
+    assert "multichannel_layout" not in serialized
 
 
 async def test_without_pulseaudio(mass: MusicAssistant) -> None:
@@ -342,8 +339,66 @@ async def test_offers_its_layout(mass: MusicAssistant) -> None:
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     assert player.declares_supported_sample_rates
     for playable in player.playable_formats:
-        assert playable.channels == (2, player.channels)
+        assert playable.channels == (2, 6)
         assert playable.sample_rates == (player.sample_rate,)
+
+
+async def test_side_pair_makes_it_7_1(mass: MusicAssistant) -> None:
+    """A side sink next to the three of 5.1 makes the player offer 7.1."""
+    with _system():
+        player = await _add_provider(
+            mass, {"pa_sink_name": HDMI, **PAIRS, "sink_side_stereo": "Side"}
+        )
+    assert player.layout == "7.1"
+    assert player._pair_sinks == {
+        "Front": (0, 1),
+        "Center": (2, 3),
+        "Surround": (4, 5),
+        "Side": (6, 7),
+    }
+    assert player._attr_name == "Multichannel Audio Out (7.1)"
+    assert all(playable.channels == (2, 8) for playable in player.playable_formats)
+
+
+@pytest.mark.parametrize(
+    ("pairs", "expected"),
+    [
+        ({}, None),
+        ({"front_stereo": "a", "center_sub": "b"}, None),
+        ({"front_stereo": "a", "center_sub": "b", "side_stereo": "d"}, None),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c"}, "5.1"),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c", "side_stereo": ""}, "5.1"),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c", "side_stereo": "d"}, "7.1"),
+    ],
+)
+async def test_layout_of_the_pairs_set(
+    mass: MusicAssistant,  # noqa: ARG001 - makes the provider importable
+    pairs: dict[str, str],
+    expected: str | None,
+) -> None:
+    """The pairs that are set tell the layout; 5.1 needs three of them."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    assert prov_mod._layout_of(pairs) == expected
+
+
+@pytest.mark.parametrize(
+    ("remaps", "expected"),
+    [
+        (["x_front_stereo", "x_center_sub", "x_rear_stereo"], ("x", "5.1")),
+        (["x_front_stereo", "x_center_sub", "x_rear_stereo", "x_side_stereo"], ("x", "7.1")),
+        (["x_front_stereo", "x_side_stereo"], None),
+    ],
+)
+async def test_detects_the_layout_of_remap_sinks(
+    mass: MusicAssistant,  # noqa: ARG001 - makes the provider importable
+    remaps: list[str],
+    expected: tuple[str, str] | None,
+) -> None:
+    """Detected remap sinks give the layout: a side sink next to the 5.1 ones is 7.1."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    sinks = [{"pa_sink_name": name, "is_remap": True} for name in remaps]
+    with patch.object(prov_mod, "enumerate_pa_sinks", return_value=sinks):
+        assert prov_mod._derive_card(HDMI) == expected
 
 
 @needs_ffmpeg
