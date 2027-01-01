@@ -674,3 +674,45 @@ async def test_stop_ends_the_play_out(mass: MusicAssistant, surround_file: Path)
     finally:
         FakeSink.latency = 0.3
     assert _actions("Front")[-1] == "close"
+
+
+def _pair_sinks(master: str, sample_rate: int) -> list[dict[str, Any]]:
+    """Return what enumerate_pa_sinks lists: the HDMI card and the three pairs on master."""
+    return [
+        {"pa_sink_name": HDMI, "name": "HDMI Surround 7.1", "master": ""},
+        *(
+            {
+                "pa_sink_name": name,
+                "name": name,
+                "master": master,
+                "sample_rate": sample_rate,
+                "bit_depth": 32,
+            }
+            for name in PAIRS.values()
+        ),
+    ]
+
+
+async def test_plays_at_the_pairs_rate(mass: MusicAssistant, caplog: Any) -> None:
+    """The player takes the rate of the pair sinks and warns when they are on another card."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    other = "alsa_output.pci-0000_07_00.6.iec958-stereo"
+    with (
+        _system(),
+        patch.object(prov_mod, "enumerate_pa_sinks", return_value=_pair_sinks(other, 48000)),
+    ):
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    assert player.sample_rate == 48000
+    assert f"Front on {other}" in caplog.text
+
+
+async def test_pairs_on_the_card(mass: MusicAssistant, caplog: Any) -> None:
+    """Pair sinks on the PulseAudio sink's card play at its rate, without a warning."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    with (
+        _system(),
+        patch.object(prov_mod, "enumerate_pa_sinks", return_value=_pair_sinks(HDMI, 192000)),
+    ):
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    assert player.sample_rate == 192000
+    assert "another card" not in caplog.text

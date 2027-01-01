@@ -260,6 +260,10 @@ class MultiChannelAudioProvider(PlayerProvider):
                 "Ensure the Stereo Pairs addon is running and has created remap sinks."
             )
             return
+        if pair_sink_names:
+            sample_rate, bit_depth = await self.mass.loop.run_in_executor(
+                None, self._pairs_format, sink_name, pair_sink_names, (sample_rate, bit_depth)
+            )
         channels = MULTICHANNEL_CHANNELS[layout]
         sink_description = await self.mass.loop.run_in_executor(None, _sink_description, sink_name)
 
@@ -298,6 +302,56 @@ class MultiChannelAudioProvider(PlayerProvider):
             bit_depth,
             list(self._player._pair_sinks.keys()),  # noqa: SLF001
         )
+
+    def _pairs_format(
+        self, sink_name: str, pair_sink_names: dict[str, str], fallback: tuple[int, int]
+    ) -> tuple[int, int]:
+        """
+        Return the rate and bit depth the configured pair sinks play at.
+
+        The audio goes to the pair sinks, so their format is the player's, whatever the
+        PulseAudio sink setting says; a pair on another card than that sink is logged, since
+        pairs on two cards drift apart and a stall resets the wrong card.
+
+        :param sink_name: The configured PulseAudio sink.
+        :param pair_sink_names: The pair sinks per pair name.
+        :param fallback: Rate and bit depth to use when the pair sinks can't be read.
+        """
+        try:
+            sinks = {s["pa_sink_name"]: s for s in enumerate_pa_sinks()}
+        except Exception as err:  # noqa: BLE001 - reading sinks must never stop the player
+            self.logger.debug("Could not read the pair sinks: %s", err)
+            return fallback
+        pairs = [sinks[name] for name in pair_sink_names.values() if name in sinks]
+        if not pairs:
+            return fallback
+        other_cards = {
+            pair["pa_sink_name"]: pair["master"]
+            for pair in pairs
+            if pair["master"] and pair["master"] != sink_name
+        }
+        if other_cards:
+            self.logger.warning(
+                "Pair sinks play on another card than the PulseAudio sink %s: %s. Set the "
+                "PulseAudio sink to the card of the pairs; pairs on different cards drift apart",
+                sink_name,
+                ", ".join(f"{pair} on {card}" for pair, card in other_cards.items()),
+            )
+        formats = {(pair["sample_rate"], pair["bit_depth"]) for pair in pairs}
+        if len(formats) > 1:
+            self.logger.warning(
+                "Pair sinks run at different formats (%s); playing at the first pair's",
+                ", ".join(f"{pair['pa_sink_name']} {pair['sample_rate']} Hz" for pair in pairs),
+            )
+        rate, depth = pairs[0]["sample_rate"], pairs[0]["bit_depth"]
+        if (rate, depth) != fallback:
+            self.logger.info(
+                "Playing at the pair sinks' %d Hz %d-bit (the PulseAudio sink runs at %d Hz %d-bit)",
+                rate,
+                depth,
+                *fallback,
+            )
+        return int(rate), int(depth)
 
     async def _register_airplay_player(self) -> None:
         """Register the player of an instance whose channel pairs play on AirPlay receivers."""
