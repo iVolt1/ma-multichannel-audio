@@ -2,13 +2,13 @@
 
 import asyncio
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import StreamType
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import PlayerMedia
@@ -18,6 +18,7 @@ from tests.test_provider import (
     _decode,
     _peak_hz,
     _queue_item,
+    _server_stream,
     needs_ffmpeg,
     surround_file_fixture,  # noqa: F401 - the surround_file fixture
 )
@@ -31,6 +32,17 @@ AIRPLAY_CONFIG: dict[str, Any] = {
     "airplay_center_sub": "apcenter",
     "airplay_rear_stereo": "apsurround",
 }
+
+
+@pytest.fixture(autouse=True)
+def _offered_receivers(mass: MusicAssistant) -> Iterator[None]:  # noqa: ARG001 - starts the server
+    """Offer the receivers as the AirPlay players of the server, which these tests do not run."""
+    options = [(name, name) for name in RECEIVERS]
+    with (
+        patch(f"{MODULE}.airplay_player_options", return_value=options),
+        patch(f"{MODULE}.provider.airplay_player_options", return_value=options),
+    ):
+        yield
 
 
 def _receiver(name: str, *, airplay2: bool = True, mode: str = "auto") -> Any:
@@ -175,6 +187,7 @@ async def _play_on_receivers(  # noqa: PLR0913
     The receivers turn down the protocols in turned_down.
     """
     receivers = {name: _receiver(name) for name in RECEIVERS}
+    item = _queue_item(str(surround_file), 6)
 
     async def fake_cli_args(_mass: Any, receiver: Any, protocol: str, **_: Any) -> list[str]:
         label = f"{receiver.name}!fail" if protocol in turned_down else receiver.name
@@ -184,11 +197,8 @@ async def _play_on_receivers(  # noqa: PLR0913
         patch(f"{MODULE}.airplay_out.build_cli_args", fake_cli_args),
         patch.object(mass.players, "get_protocol", side_effect=receivers.get),
         patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
-        patch.object(
-            mass.player_queues,
-            "get_item",
-            return_value=_queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
-        ),
+        patch.object(mass.player_queues, "get_item", return_value=item),
+        _server_stream(mass, {"qi": item}),
     ):
         await player.play_media(PlayerMedia(uri="x", queue_item_id="qi"))
         if pause_at:

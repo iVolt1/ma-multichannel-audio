@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 from music_assistant_models.config_entries import ConfigValueOption
-from music_assistant_models.enums import ProviderTier, StreamType
+from music_assistant_models.enums import ProviderTier
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.mass import MusicAssistant
@@ -25,7 +25,7 @@ from tests import DOMAIN
 # the server imports a community provider under its own providers package
 MODULE = f"music_assistant.providers.{DOMAIN}"
 HDMI = "alsa_output.pci-0000_08_00.1.hdmi-surround71-extra1"
-SINKS = [HDMI, "Front", "Center", "Surround"]
+SINKS = [HDMI, "Front", "Center", "Surround", "Side"]
 PAIRS = {
     "sink_front_stereo": "Front",
     "sink_center_sub": "Center",
@@ -130,7 +130,7 @@ def _system(*, pulse: bool = True, bit_depth: int = 32) -> Iterator[None]:
         patch.object(init_mod, "_get_pa_sink_options", return_value=options),
         patch.object(prov_mod.ctypes, "CDLL", cdll),
         patch.object(prov_mod, "_query_sink_format", return_value=(192000, bit_depth, 8)),
-        patch.object(prov_mod, "_derive_card_name", return_value=None),
+        patch.object(prov_mod, "_derive_card", return_value=None),
         patch.object(
             prov_mod,
             "enumerate_pa_sinks",
@@ -154,13 +154,27 @@ async def _add_provider(mass: MusicAssistant, values: dict[str, Any]) -> Any:
     raise AssertionError("the player was not registered")
 
 
-def _queue_item(
-    stream_type: StreamType, path: str | None, channels: int, seek: float = 0, duration: int = 2
-) -> Any:
-    details = MagicMock(stream_type=stream_type, path=path, seek_position=seek, duration=duration)
-    details.audio_format.channels = channels
-    details.audio_format.sample_rate = 48000
-    return MagicMock(streamdetails=details)
+def _queue_item(path: str | None, channels: int) -> Any:
+    """Return a queue item whose stream carries the file at path, or a URL, in channels."""
+    return MagicMock(stream_path=path, stream_channels=channels)
+
+
+@contextmanager
+def _server_stream(mass: MusicAssistant, items: dict[str, Any]) -> Iterator[None]:
+    """Have the server stream each queue item as its file, in the channel count of the item."""
+
+    async def _url(_protocol_id: str, media: PlayerMedia) -> str:
+        return items[str(media.queue_item_id)].stream_path or "http://x/s.flac"
+
+    with (
+        patch.object(mass.streams, "resolve_stream_url", AsyncMock(side_effect=_url)),
+        patch.object(
+            mass.streams.audio,
+            "queue_item_channel_count",
+            side_effect=lambda item: item.stream_channels,
+        ),
+    ):
+        yield
 
 
 async def _play(mass: MusicAssistant, player: Any, item: Any, stop_after: float = 0) -> None:
@@ -172,6 +186,7 @@ async def _play(mass: MusicAssistant, player: Any, item: Any, stop_after: float 
         patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
         patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
         patch.object(mass.player_queues, "get_item", return_value=item),
+        _server_stream(mass, {"qi": item}),
     ):
         await player.play_media(PlayerMedia(uri="x", queue_item_id="qi"))
         if stop_after:
@@ -287,10 +302,7 @@ async def test_settings_texts(mass: MusicAssistant) -> None:
         "Auto-detect",
         *SINKS,
     ]
-    assert [o["title"] for o in serialized["multichannel_layout"]["options"]] == [
-        "5.1 Surround (6 channels)",
-        "7.1 Surround (8 channels)",
-    ]
+    assert "multichannel_layout" not in serialized
 
 
 async def test_without_pulseaudio(mass: MusicAssistant) -> None:
@@ -317,74 +329,103 @@ async def test_without_pulseaudio(mass: MusicAssistant) -> None:
 
 
 async def test_routing(mass: MusicAssistant) -> None:
-    """A multichannel local file is read from disk; anything else uses the stream of the server."""
+    """Every source plays from the stream of the server, in the channel count it delivers."""
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
-    cases = [
-        (_queue_item(StreamType.LOCAL_FILE, "/media/a.flac", 6), ("/media/a.flac", 6), False),
-        (_queue_item(StreamType.LOCAL_FILE, "/media/b.flac", 2), ("http://ma/x.flac", 2), True),
-        (_queue_item(StreamType.HTTP, None, 2), ("http://ma/x.flac", 2), True),
-    ]
-    for item, expected, uses_stream in cases:
+    cases = [(_queue_item("/media/a.flac", 6), 6), (_queue_item(None, 2), 2)]
+    for item, channels in cases:
         with (
             patch.object(type(player), "_playback_loop", AsyncMock()) as loop,
-            patch.object(
-                mass.streams, "resolve_stream_url", AsyncMock(return_value="http://ma/x.flac")
-            ) as url,
             patch.object(
                 mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")
             ),
             patch.object(mass.player_queues, "get_item", return_value=item),
+            _server_stream(mass, {"qi": item}),
         ):
             await player.play_media(PlayerMedia(uri="x", queue_item_id="qi"))
             await asyncio.sleep(0.05)
-        assert loop.call_args.args[-3:-1] == expected
-        assert url.called is uses_stream
+        assert loop.call_args.args[-3:] == (item.stream_path or "http://x/s.flac", channels, 0.0)
+
+
+async def test_offers_its_layout(mass: MusicAssistant) -> None:
+    """The player plays stereo and its own layout in the one rate of its sinks."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    assert player.declares_supported_sample_rates
+    for playable in player.playable_formats:
+        assert playable.channels == (2, 6)
+        assert playable.sample_rates == (player.sample_rate,)
+
+
+async def test_side_pair_makes_it_7_1(mass: MusicAssistant) -> None:
+    """A side sink next to the three of 5.1 makes the player offer 7.1."""
+    with _system():
+        player = await _add_provider(
+            mass, {"pa_sink_name": HDMI, **PAIRS, "sink_side_stereo": "Side"}
+        )
+    assert player.layout == "7.1"
+    assert player._pair_sinks == {
+        "Front": (0, 1),
+        "Center": (2, 3),
+        "Surround": (4, 5),
+        "Side": (6, 7),
+    }
+    assert player._attr_name == "Multichannel Audio Out (7.1)"
+    assert all(playable.channels == (2, 8) for playable in player.playable_formats)
+
+
+@pytest.mark.parametrize(
+    ("pairs", "expected"),
+    [
+        ({}, None),
+        ({"front_stereo": "a", "center_sub": "b"}, None),
+        ({"front_stereo": "a", "center_sub": "b", "side_stereo": "d"}, None),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c"}, "5.1"),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c", "side_stereo": ""}, "5.1"),
+        ({"front_stereo": "a", "center_sub": "b", "rear_stereo": "c", "side_stereo": "d"}, "7.1"),
+    ],
+)
+async def test_layout_of_the_pairs_set(
+    mass: MusicAssistant,  # noqa: ARG001 - makes the provider importable
+    pairs: dict[str, str],
+    expected: str | None,
+) -> None:
+    """The pairs that are set tell the layout; 5.1 needs three of them."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    assert prov_mod._layout_of(pairs) == expected
+
+
+@pytest.mark.parametrize(
+    ("remaps", "expected"),
+    [
+        (["x_front_stereo", "x_center_sub", "x_rear_stereo"], ("x", "5.1")),
+        (["x_front_stereo", "x_center_sub", "x_rear_stereo", "x_side_stereo"], ("x", "7.1")),
+        (["x_front_stereo", "x_side_stereo"], None),
+    ],
+)
+async def test_detects_the_layout_of_remap_sinks(
+    mass: MusicAssistant,  # noqa: ARG001 - makes the provider importable
+    remaps: list[str],
+    expected: tuple[str, str] | None,
+) -> None:
+    """Detected remap sinks give the layout: a side sink next to the 5.1 ones is 7.1."""
+    prov_mod = importlib.import_module(f"{MODULE}.provider")
+    sinks = [{"pa_sink_name": name, "is_remap": True} for name in remaps]
+    with patch.object(prov_mod, "enumerate_pa_sinks", return_value=sinks):
+        assert prov_mod._derive_card(HDMI) == expected
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize(("bit_depth", "seek"), [(32, 0), (32, 1.0), (24, 0), (16, 0)])
-async def test_plays_each_pair(
-    mass: MusicAssistant, surround_file: Path, bit_depth: int, seek: float
-) -> None:
-    """Each sink receives its own channel pair, in its own sample format, from the seek on."""
+@pytest.mark.parametrize("bit_depth", [32, 24, 16])
+async def test_plays_each_pair(mass: MusicAssistant, surround_file: Path, bit_depth: int) -> None:
+    """Each sink receives its own channel pair, in its own sample format."""
     with _system(bit_depth=bit_depth):
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
-    await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6, seek))
-    _assert_pairs(player.sample_rate, 2.0 - seek, bit_depth)
+    await _play(mass, player, _queue_item(str(surround_file), 6))
+    _assert_pairs(player.sample_rate, 2.0, bit_depth)
     # played out before closing, so the end of the file is heard
     for sink in TONES:
         assert _actions(sink)[-2:] == ["latency", "close"], sink
-
-
-@needs_ffmpeg
-async def test_reports_file_processing(mass: MusicAssistant, surround_file: Path) -> None:
-    """A file read from disk is reported as decoded to the layout, unnormalized, without DSP."""
-    with _system(bit_depth=24):
-        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
-    item = _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6)
-    manager = MagicMock()
-    with (
-        patch.object(mass.streams, "audio_processing", manager, create=True),
-        patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
-        patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
-        patch.object(mass.player_queues, "get_item", return_value=item),
-    ):
-        await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", queue_session_id="s"))
-        await player.stop()
-    runtime = manager.update_item_runtime.call_args
-    assert runtime.args == ("q", "s", "qi")
-    assert runtime.kwargs["input_format"] is item.streamdetails.audio_format
-    assert runtime.kwargs["pcm_format"].bit_depth == 32
-    assert runtime.kwargs["pcm_format"].channels == 6
-    assert runtime.kwargs["normalization"].mode == "disabled"
-    output = manager.update_output.call_args
-    assert output.kwargs == {"queue_id": "q", "session_id": "s", "queue_item_id": "qi"}
-    details = output.args[1].output_details
-    assert details.dsp.state == "disabled"
-    assert details.output_format.bit_depth == 24
-    assert details.output_format.sample_rate == player.sample_rate
-    assert details.output_format.channels == 6
 
 
 @needs_ffmpeg
@@ -394,9 +435,7 @@ async def test_pause_keeps_audio(mass: MusicAssistant, surround_file: Path) -> N
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     FakeSink.realtime = True
     try:
-        task = asyncio.create_task(
-            _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
-        )
+        task = asyncio.create_task(_play(mass, player, _queue_item(str(surround_file), 6)))
         await asyncio.sleep(0.6)
         await player.pause()
         frozen = player.corrected_elapsed_time
@@ -416,9 +455,7 @@ async def test_stop_does_not_drain(mass: MusicAssistant, surround_file: Path) ->
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     FakeSink.realtime = True
     try:
-        await _play(
-            mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6), stop_after=0.4
-        )
+        await _play(mass, player, _queue_item(str(surround_file), 6), stop_after=0.4)
     finally:
         FakeSink.realtime = False
     assert not any(action == "drain" for _, action in FakeSink.events)
@@ -435,22 +472,19 @@ async def test_starts_next_item_at_end(
     queue = MagicMock(queue_id="q")
     queue.current_item.queue_item_id = "qi"
     play_index = AsyncMock()
+    item = _queue_item(str(surround_file), 6)
     FakeSink.realtime = bool(stop_after)
     try:
         with (
             patch(f"{MODULE}.player._PLAYBACK_METHOD", MagicMock()),
             patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
             patch.object(mass.player_queues, "get_active_queue", return_value=queue),
-            patch.object(
-                mass.player_queues,
-                "get_item",
-                return_value=_queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
-            ),
+            patch.object(mass.player_queues, "get_item", return_value=item),
             patch.object(
                 mass.player_queues, "get_next_item", return_value=MagicMock(queue_item_id="next")
             ),
             patch.object(mass.player_queues, "play_index", play_index),
-            patch.object(mass.player_queues, "track_loaded_in_buffer"),
+            _server_stream(mass, {"qi": item}),
         ):
             await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", source_id="q"))
             if stop_after:
@@ -471,16 +505,15 @@ async def test_starts_next_item_at_end(
 
 async def _play_queue(
     mass: MusicAssistant, player: Any, items: dict[str, Any], next_id: str
-) -> tuple[AsyncMock, MagicMock]:
+) -> AsyncMock:
     """
     Play item "qi" of a queue with the given items, hand over next_id, and wait for the end.
 
-    Returns the mocks of play_index and track_loaded_in_buffer.
+    Returns the mock of play_index.
     """
     queue = MagicMock(queue_id="q")
     queue.current_item.queue_item_id = "qi"
     play_index = AsyncMock()
-    loaded = MagicMock()
     FakeSink.received.clear()
     FakeSink.events.clear()
     FakeSink.write_sizes.clear()
@@ -495,8 +528,7 @@ async def _play_queue(
             return_value=MagicMock(queue_item_id=next_id, name=next_id),
         ),
         patch.object(mass.player_queues, "play_index", play_index),
-        patch.object(mass.player_queues, "track_loaded_in_buffer", loaded),
-        patch.object(mass.streams, "resolve_stream_url", AsyncMock(return_value="http://x/s.flac")),
+        _server_stream(mass, items),
     ):
         await player.play_media(PlayerMedia(uri="x", queue_item_id="qi", source_id="q"))
         await player.enqueue_next_media(PlayerMedia(uri="y", queue_item_id="qi2", source_id="q"))
@@ -505,7 +537,7 @@ async def _play_queue(
             if player._playback_task is None:
                 break
         await asyncio.sleep(0.1)
-    return play_index, loaded
+    return play_index
 
 
 @needs_ffmpeg
@@ -513,7 +545,7 @@ async def test_plays_on_into_enqueued_item(mass: MusicAssistant, surround_file: 
     """An enqueued file plays on into the open streams: no drain or close between the two."""
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
-    item = _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6)
+    item = _queue_item(str(surround_file), 6)
     switched: list[str | None] = []
     original = player._switch_media
 
@@ -524,7 +556,7 @@ async def test_plays_on_into_enqueued_item(mass: MusicAssistant, surround_file: 
     FakeSink.realtime = True
     try:
         with patch.object(player, "_switch_media", side_effect=_switch_media):
-            play_index, loaded = await _play_queue(mass, player, {"qi": item, "qi2": item}, "qi2")
+            play_index = await _play_queue(mass, player, {"qi": item, "qi2": item}, "qi2")
     finally:
         FakeSink.realtime = False
     _assert_pairs(player.sample_rate, 4.0)
@@ -533,7 +565,6 @@ async def test_plays_on_into_enqueued_item(mass: MusicAssistant, surround_file: 
         assert [a for a in _actions(sink) if a != "latency"] == ["close"], sink
         assert _actions(sink)[-2:] == ["latency", "close"], sink
     assert switched == ["qi2"]
-    assert [c.args for c in loaded.call_args_list] == [("q", "qi"), ("q", "qi2")]
     play_index.assert_not_called()
 
 
@@ -550,21 +581,12 @@ async def test_reopens_for_another_item(
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     items = {
-        "qi": _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6),
-        "qi2": _queue_item(StreamType.HTTP, None, 2),
+        "qi": _queue_item(str(surround_file), 6),
+        "qi2": _queue_item(None, 2),
     }
-    play_index, _ = await _play_queue(mass, player, items, next_id)
+    play_index = await _play_queue(mass, player, items, next_id)
     _assert_pairs(player.sample_rate, 2.0)
     play_index.assert_awaited_once_with("q", next_id)
-
-
-@needs_ffmpeg
-async def test_resume_at_end_starts_over(mass: MusicAssistant, surround_file: Path) -> None:
-    """A resume at the end of a file that already played out starts it from the beginning."""
-    with _system():
-        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
-    await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6, seek=2.0))
-    _assert_pairs(player.sample_rate, 2.0)
 
 
 @needs_ffmpeg
@@ -583,7 +605,7 @@ async def test_stalled_card_is_restarted(mass: MusicAssistant, surround_file: Pa
     FakeSink.stall_after = 30
     try:
         with patch(f"{MODULE}.pa_simple.suspend_resume_sink", _restart):
-            await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
+            await _play(mass, player, _queue_item(str(surround_file), 6))
     finally:
         FakeSink.stall_after = None
     assert kicks == [HDMI]
@@ -595,7 +617,7 @@ async def test_buffer_setting(mass: MusicAssistant, surround_file: Path) -> None
     """The PulseAudio buffer setting sizes the streams and their chunks."""
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS, "pa_buffer_ms": 600})
-    await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
+    await _play(mass, player, _queue_item(str(surround_file), 6))
     assert FakeSink.opened_with["buffer_msec"] == 600
     # 600 ms takes 20 ms chunks, each pair 2 channels of 4 bytes
     assert FakeSink.write_sizes[0] == player.sample_rate * 20 // 1000 * 2 * 4
@@ -615,7 +637,7 @@ async def test_position_waits_for_full_buffer(mass: MusicAssistant, surround_fil
     FakeSink.realtime = True
     try:
         with patch.object(player, "_report_audible", side_effect=_report_audible):
-            await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
+            await _play(mass, player, _queue_item(str(surround_file), 6))
     finally:
         FakeSink.realtime = False
     assert written_at_start
@@ -627,7 +649,7 @@ async def test_short_item_fills_the_buffer(mass: MusicAssistant, surround_file: 
     """An item shorter than the buffer is topped up with silence, so PulseAudio plays it."""
     with _system():
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS, "pa_buffer_ms": 3000})
-    await _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
+    await _play(mass, player, _queue_item(str(surround_file), 6))
     pcm = _decode(bytes(FakeSink.received["Front"]), 32)
     assert len(pcm) >= player.sample_rate * 3
     assert not pcm[player.sample_rate * 2 + 100 :].any()
@@ -640,9 +662,7 @@ async def test_stop_ends_the_play_out(mass: MusicAssistant, surround_file: Path)
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     FakeSink.latency = 30.0
     try:
-        task = asyncio.create_task(
-            _play(mass, player, _queue_item(StreamType.LOCAL_FILE, str(surround_file), 6))
-        )
+        task = asyncio.create_task(_play(mass, player, _queue_item(str(surround_file), 6)))
         for _ in range(100):
             await asyncio.sleep(0.05)
             if _actions("Surround")[-1:] == ["latency"]:

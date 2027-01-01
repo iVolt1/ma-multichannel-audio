@@ -23,7 +23,6 @@ from .constants import (
     CONF_AIRPLAY_SIDE,
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
-    CONF_MULTICHANNEL_LAYOUT,
     CONF_OUTPUT_TYPE,
     CONF_PA_BUFFER_MS,
     CONF_PA_SINK_NAME,
@@ -31,8 +30,6 @@ from .constants import (
     CONF_SINK_FRONT,
     CONF_SINK_REAR,
     CONF_SINK_SIDE,
-    MULTICHANNEL_LAYOUT_51,
-    MULTICHANNEL_LAYOUT_71,
     OUTPUT_AIRPLAY,
     OUTPUT_PULSEAUDIO,
     PA_BUFFER_MS_DEFAULT,
@@ -112,15 +109,6 @@ async def get_config_entries(
             required=False,
             depends_on=CONF_OUTPUT_TYPE,
             depends_on_value=OUTPUT_PULSEAUDIO,
-        ),
-        ConfigEntry(
-            key=CONF_MULTICHANNEL_LAYOUT,
-            type=ConfigEntryType.STRING,
-            options=[
-                ConfigValueOption(MULTICHANNEL_LAYOUT_51, translation_key="surround_51"),
-                ConfigValueOption(MULTICHANNEL_LAYOUT_71, translation_key="surround_71"),
-            ],
-            default_value=MULTICHANNEL_LAYOUT_51,
         ),
         ConfigEntry(
             key=CONF_CHANNEL_MAP,

@@ -5,12 +5,13 @@ A [Music Assistant](https://music-assistant.io) community provider that plays di
 card or HDMI output, or over AirPlay, with each pair on its own AirPlay receiver (a HomePod, an
 AirPlay speaker or a shairport-sync zone), all started together on one shared clock.
 
-Music Assistant mixes every source down to stereo before it reaches a player. For multichannel
-files from your local library, this provider reads the file itself and sends each channel pair
-(front, center/LFE, surround, side) to its own PulseAudio stereo sink, or to its own AirPlay
-receiver through Music Assistant's own AirPlay sender, preferring AirPlay 2. Everything else
-(stereo files, radio, streaming services) plays through Music Assistant's normal stream on the
-front pair.
+The player tells Music Assistant that it takes 5.1, or 7.1 when it has a side pair. Choose that
+layout in the player's **Output channel mode** setting and Music Assistant streams every source
+in it, with its volume normalization, DSP and crossfade. This provider sends each channel pair (front, center/LFE,
+surround, side) to its own PulseAudio stereo sink, or to its own AirPlay receiver through Music
+Assistant's own AirPlay sender, preferring AirPlay 2. With **Output channel mode** on stereo,
+the default, the player plays the stereo mix on the front pair; **Stereo upmix** can place it
+on the other speakers too.
 
 ## What you need
 
@@ -20,8 +21,9 @@ front pair.
   remap sink per channel pair on that output, for example created by an app that sets up stereo
   pairs, or by `module-remap-sink` lines in your PulseAudio configuration.
 - For AirPlay: one AirPlay receiver per channel pair, each an AirPlay player in Music Assistant.
-- Multichannel music as local files (FLAC, WAV and similar) in a Music Assistant filesystem
-  music source.
+- Music Assistant 2.12 or later, which has the multi-channel support, and
+  multichannel music from a source that reports its channel count: local files, Plex, Jellyfin,
+  Emby, OpenSubsonic or a URL. Streaming services stay stereo.
 
 ## Setup
 
@@ -30,10 +32,16 @@ Add **Multichannel Audio Out** in Music Assistant under Settings > Players, then
 | Setting | What to choose |
 |---|---|
 | PulseAudio sink | The 5.1 or 7.1 sink of the card or HDMI output. |
-| Channel layout | 5.1 or 7.1, matching the profile of that output. |
-| Channel map | FLAC / PCM standard for almost all files; DVD / AC3 if center and LFE come out swapped. |
+| Channel map | How the pairs are wired: FLAC / PCM standard for almost all cards; DVD / AC3 if your card has center and LFE swapped. The stream itself always comes in the FLAC order. |
 | Front, Center / LFE, Rear, Side sinks | The remap sink that plays each channel pair. Leave them all on Auto-detect if your remap sinks are named `<prefix>_front_stereo`, `<prefix>_center_sub`, `<prefix>_rear_stereo` and `<prefix>_side_stereo`. |
 | PulseAudio buffer (advanced) | 300 ms by default. Raise it, up to 5000 ms, if playback drops out while the host is busy or over a network sink such as a PulseAudio tunnel. |
+
+There is no layout setting: the pairs decide what the player offers. Front, Center / LFE and Rear
+make a 5.1 player, and a Side sink next to them (set, or found by Auto-detect) makes it 7.1. With
+one of the three missing, Auto-detect looks for remap sinks instead, and without them the player
+is not added. An S/PDIF output, optical or coaxial,
+carries stereo only, because 5.1 over S/PDIF has to be compressed and this provider plays
+uncompressed audio.
 
 The provider adds one player, named after the provider instance if you gave it a name.
 Otherwise it takes the instance's default name and the layout, such as
@@ -45,8 +53,8 @@ Under the name, the player shows the layout and the sink it plays to, such as
 
 Instead of PulseAudio sinks, each channel pair can play on its own AirPlay receiver, such as a
 HomePod, an AirPlay speaker or a shairport-sync zone. Set **Output** to **AirPlay receivers**,
-pick the channel layout and channel map as above, and pick an AirPlay player for every pair the
-layout uses (Front, Center / LFE, Rear and, for 7.1, Side), a different one for each pair. The
+pick the channel map as above, and pick an AirPlay player for Front, Center / LFE and Rear and,
+for 7.1, Side, a different one for each pair. Without a Side receiver the player is 5.1. The
 receivers must be AirPlay players in Music Assistant.
 
 - Each pair plays through Music Assistant's own AirPlay sender (cliairplay), and all of them start
@@ -78,7 +86,7 @@ pair sinks differ.
 
 ## Good to know
 
-- Seek, pause and the progress bar work for files read directly.
+- Seek, pause and the progress bar work as they do for any player.
 - An album plays without gaps when the player's **Playback method** setting (in its **Generic**
   settings) is **Track by track, queued on the player**: the next track plays on into the open
   sinks. The default, **Track by track, started by Music Assistant**, leaves a short gap
@@ -91,10 +99,8 @@ pair sinks differ.
   that much later too, as PulseAudio still plays what it holds, and a resume refills the buffer
   first. A stop or skip ends the playback at once.
 - Audio is resampled to the rate of the output sink.
-- A multichannel file is read from disk, not through Music Assistant's stream, so Music
-  Assistant's volume normalization and DSP settings do not apply to it. The audio details of
-  the player say so: the file's format, its decoding to the player's layout, no normalization,
-  no DSP, and the format played (on a server that shows these details).
+- Only a player that plays alone gets a 5.1 or 7.1 stream. In a group, Music Assistant sends
+  the members the stereo mix.
 
 ## Support
 
