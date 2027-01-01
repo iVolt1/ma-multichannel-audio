@@ -279,6 +279,8 @@ def enumerate_pa_sinks() -> list[dict[str, Any]]:
       - max_output_channels: number of channels
       - sample_rate: sink native sample rate in Hz
       - bit_depth: sink native bit depth (16, 24, or 32)
+      - master: the sink a remap sink plays on (device.master_device), or "" where the
+        sound server does not say (PipeWire)
       - is_remap: True for module-remap-sink.c sinks (detected via the
         literal driver string on real PulseAudio, or via the node.group
         property on PipeWire's pulse-compat layer — see inline comment)
@@ -346,6 +348,7 @@ def enumerate_pa_sinks() -> list[dict[str, Any]]:
                 "sample_rate": sample_rate,
                 "bit_depth": bit_depth,
                 "is_remap": is_remap,
+                "master": properties.get("device.master_device", ""),
             }
         )
     return sinks
