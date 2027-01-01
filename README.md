@@ -34,6 +34,7 @@ Add **Multichannel Audio Out** in Music Assistant under Settings > Players, then
 | PulseAudio sink | The 5.1 or 7.1 sink of the card or HDMI output. |
 | Channel map | How the pairs are wired: FLAC / PCM standard for almost all cards; DVD / AC3 if your card has center and LFE swapped. The stream itself always comes in the FLAC order. |
 | Front, Center / LFE, Rear, Side sinks | The remap sink that plays each channel pair. Leave them all on Auto-detect if your remap sinks are named `<prefix>_front_stereo`, `<prefix>_center_sub`, `<prefix>_rear_stereo` and `<prefix>_side_stereo`. |
+| PulseAudio buffer (advanced) | 300 ms by default. Raise it, up to 5000 ms, if playback drops out while the host is busy or over a network sink such as a PulseAudio tunnel. |
 
 There is no layout setting: the pairs decide what the player offers. Front, Center / LFE and Rear
 make a 5.1 player, and a Side sink next to them (set, or found by Auto-detect) makes it 7.1. With
@@ -93,6 +94,10 @@ pair sinks differ.
   track after a 5.1 file, always starts after a short gap. This needs a server with playback
   methods (the 2.11 nightlies on); an older server plays track by track.
 - The player does not join sync groups with other players.
+- A larger PulseAudio buffer takes that much longer to start, since PulseAudio plays once the
+  buffer is full; the progress bar starts at that moment. A pause or a volume change is heard
+  that much later too, as PulseAudio still plays what it holds, and a resume refills the buffer
+  first. A stop or skip ends the playback at once.
 - Audio is resampled to the rate of the output sink.
 - Only a player that plays alone gets a 5.1 or 7.1 stream. In a group, Music Assistant sends
   the members the stereo mix.

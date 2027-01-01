@@ -60,6 +60,10 @@
         "auto": "Auto-detect"
       }
     },
+    "pa_buffer_ms": {
+      "label": "PulseAudio buffer (ms)",
+      "description": "How much audio each channel pair's PulseAudio stream holds ahead of what is heard. Raise it if playback drops out while the host is busy or over a network sink (e.g. a PulseAudio tunnel), up to 5000 ms. Playback starts once the buffer is full, and a pause or volume change is heard that much later."
+    },
     "airplay_front_stereo": {
       "label": "Front L/R AirPlay receiver",
       "description": "AirPlay player that plays this channel pair. Front, Center / LFE and Rear need one each; each receiver plays one pair, so pick a different receiver for each pair.",

@@ -24,6 +24,7 @@ from .constants import (
     CONF_CHANNEL_MAP,
     CONF_CUSTOM_CHANNEL_MAP,
     CONF_OUTPUT_TYPE,
+    CONF_PA_BUFFER_MS,
     CONF_PA_SINK_NAME,
     CONF_SINK_CENTER,
     CONF_SINK_FRONT,
@@ -31,6 +32,8 @@ from .constants import (
     CONF_SINK_SIDE,
     OUTPUT_AIRPLAY,
     OUTPUT_PULSEAUDIO,
+    PA_BUFFER_MS_DEFAULT,
+    PA_BUFFER_MS_RANGE,
 )
 from .provider import MultiChannelAudioProvider
 
@@ -134,6 +137,15 @@ async def get_config_entries(
                 depends_on_value=OUTPUT_PULSEAUDIO,
             )
             for key in (CONF_SINK_FRONT, CONF_SINK_CENTER, CONF_SINK_REAR, CONF_SINK_SIDE)
+        ),
+        ConfigEntry(
+            key=CONF_PA_BUFFER_MS,
+            type=ConfigEntryType.INTEGER,
+            default_value=PA_BUFFER_MS_DEFAULT,
+            range=PA_BUFFER_MS_RANGE,
+            advanced=True,
+            depends_on=CONF_OUTPUT_TYPE,
+            depends_on_value=OUTPUT_PULSEAUDIO,
         ),
         *(
             ConfigEntry(

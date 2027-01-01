@@ -98,6 +98,11 @@ CONF_OUTPUT_TYPE = "output_type"
 OUTPUT_PULSEAUDIO = "pulseaudio"
 OUTPUT_AIRPLAY = "airplay"
 
+# How much audio each PulseAudio pair stream holds ahead of what is heard
+CONF_PA_BUFFER_MS = "pa_buffer_ms"
+PA_BUFFER_MS_DEFAULT = 300
+PA_BUFFER_MS_RANGE = (100, 5000)
+
 CONF_AIRPLAY_FRONT = "airplay_front_stereo"
 CONF_AIRPLAY_CENTER = "airplay_center_sub"
 CONF_AIRPLAY_REAR = "airplay_rear_stereo"

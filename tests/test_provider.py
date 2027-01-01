@@ -42,6 +42,10 @@ class FakeSink:
     received: ClassVar[dict[str, bytearray]] = {}
     events: ClassVar[list[tuple[str, str]]] = []
     realtime = False
+    latency = 0.3
+    # the keyword arguments the last stream was opened with, and each write's size
+    opened_with: ClassVar[dict[str, Any]] = {}
+    write_sizes: ClassVar[list[int]] = []
     # set to make writes block after this many chunks until the sink is restarted
     stall_after: int | None = None
     restarted = threading.Event()
@@ -52,6 +56,7 @@ class FakeSink:
         self.rate = kwargs["rate"]
         self.width = kwargs["bit_depth"] // 8
         FakeSink.received[sink_name] = bytearray()
+        FakeSink.opened_with = kwargs
 
     def write(self, data: bytes) -> None:
         """Record a chunk; real sinks drain in parallel, so pace on one of them."""
@@ -61,6 +66,8 @@ class FakeSink:
             if len(FakeSink.received[self.sink]) // (2 * self.width) >= stall_at * chunk_frames:
                 FakeSink.restarted.wait(timeout=10)
         FakeSink.received[self.sink] += data
+        if self.sink == "Front":
+            FakeSink.write_sizes.append(len(data))
         if FakeSink.realtime and self.sink == "Front":
             import time  # noqa: PLC0415
 
@@ -76,7 +83,8 @@ class FakeSink:
 
     def get_latency(self) -> float:
         """Report a fixed latency."""
-        return 0.3
+        FakeSink.events.append((self.sink, "latency"))
+        return FakeSink.latency
 
 
 @pytest.fixture(name="surround_file", scope="session")
@@ -173,6 +181,7 @@ async def _play(mass: MusicAssistant, player: Any, item: Any, stop_after: float 
     """Play one queue item on the player and wait for its playback to finish."""
     FakeSink.received.clear()
     FakeSink.events.clear()
+    FakeSink.write_sizes.clear()
     with (
         patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
         patch.object(mass.player_queues, "get_active_queue", return_value=MagicMock(queue_id="q")),
@@ -187,6 +196,11 @@ async def _play(mass: MusicAssistant, player: Any, item: Any, stop_after: float 
             await asyncio.sleep(0.05)
             if player._playback_task is None or player._playback_task.done():
                 return
+
+
+def _actions(sink: str) -> list[str]:
+    """Return what happened to one sink, in order."""
+    return [action for s, action in FakeSink.events if s == sink]
 
 
 def _peak_hz(samples: np.ndarray, rate: int) -> int:
@@ -409,9 +423,9 @@ async def test_plays_each_pair(mass: MusicAssistant, surround_file: Path, bit_de
         player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
     await _play(mass, player, _queue_item(str(surround_file), 6))
     _assert_pairs(player.sample_rate, 2.0, bit_depth)
-    # drained before closing, so the end of the file is heard
+    # played out before closing, so the end of the file is heard
     for sink in TONES:
-        assert FakeSink.events.index((sink, "drain")) < FakeSink.events.index((sink, "close"))
+        assert _actions(sink)[-2:] == ["latency", "close"], sink
 
 
 @needs_ffmpeg
@@ -502,6 +516,7 @@ async def _play_queue(
     play_index = AsyncMock()
     FakeSink.received.clear()
     FakeSink.events.clear()
+    FakeSink.write_sizes.clear()
     with (
         patch(f"{MODULE}.player._PLAYBACK_METHOD", MagicMock()),
         patch(f"{MODULE}.pa_simple.PASimpleStream", FakeSink),
@@ -545,9 +560,10 @@ async def test_plays_on_into_enqueued_item(mass: MusicAssistant, surround_file: 
     finally:
         FakeSink.realtime = False
     _assert_pairs(player.sample_rate, 4.0)
-    # each sink drained and closed once, at the end of the second item
+    # each sink played out and closed once, at the end of the second item
     for sink in TONES:
-        assert [action for s, action in FakeSink.events if s == sink] == ["drain", "close"], sink
+        assert [a for a in _actions(sink) if a != "latency"] == ["close"], sink
+        assert _actions(sink)[-2:] == ["latency", "close"], sink
     assert switched == ["qi2"]
     play_index.assert_not_called()
 
@@ -594,3 +610,67 @@ async def test_stalled_card_is_restarted(mass: MusicAssistant, surround_file: Pa
         FakeSink.stall_after = None
     assert kicks == [HDMI]
     _assert_pairs(player.sample_rate, 2.0)
+
+
+@needs_ffmpeg
+async def test_buffer_setting(mass: MusicAssistant, surround_file: Path) -> None:
+    """The PulseAudio buffer setting sizes the streams and their chunks."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS, "pa_buffer_ms": 600})
+    await _play(mass, player, _queue_item(str(surround_file), 6))
+    assert FakeSink.opened_with["buffer_msec"] == 600
+    # 600 ms takes 20 ms chunks, each pair 2 channels of 4 bytes
+    assert FakeSink.write_sizes[0] == player.sample_rate * 20 // 1000 * 2 * 4
+    _assert_pairs(player.sample_rate, 2.0)
+
+
+@needs_ffmpeg
+async def test_position_waits_for_full_buffer(mass: MusicAssistant, surround_file: Path) -> None:
+    """The position starts once the buffer is full, when PulseAudio starts playing."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS, "pa_buffer_ms": 600})
+    written_at_start: list[int] = []
+
+    def _report_audible() -> None:
+        written_at_start.append(len(FakeSink.received["Front"]) // 8)
+
+    FakeSink.realtime = True
+    try:
+        with patch.object(player, "_report_audible", side_effect=_report_audible):
+            await _play(mass, player, _queue_item(str(surround_file), 6))
+    finally:
+        FakeSink.realtime = False
+    assert written_at_start
+    assert written_at_start[0] >= player.sample_rate * 0.6
+
+
+@needs_ffmpeg
+async def test_short_item_fills_the_buffer(mass: MusicAssistant, surround_file: Path) -> None:
+    """An item shorter than the buffer is topped up with silence, so PulseAudio plays it."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS, "pa_buffer_ms": 3000})
+    await _play(mass, player, _queue_item(str(surround_file), 6))
+    pcm = _decode(bytes(FakeSink.received["Front"]), 32)
+    assert len(pcm) >= player.sample_rate * 3
+    assert not pcm[player.sample_rate * 2 + 100 :].any()
+
+
+@needs_ffmpeg
+async def test_stop_ends_the_play_out(mass: MusicAssistant, surround_file: Path) -> None:
+    """A stop while the buffer plays out closes the streams at once."""
+    with _system():
+        player = await _add_provider(mass, {"pa_sink_name": HDMI, **PAIRS})
+    FakeSink.latency = 30.0
+    try:
+        task = asyncio.create_task(_play(mass, player, _queue_item(str(surround_file), 6)))
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if _actions("Surround")[-1:] == ["latency"]:
+                break
+        started = asyncio.get_running_loop().time()
+        await player.stop()
+        assert asyncio.get_running_loop().time() - started < 1
+        await task
+    finally:
+        FakeSink.latency = 0.3
+    assert _actions("Front")[-1] == "close"
